@@ -1,2 +1,8 @@
 nodeLinker: hoisted
 storeDir: .pnpm-store
+# esbuild (used by vite) has a postinstall script: pnpm 10+ needs it approved,
+# pnpm 12 stops the install otherwise. `allowBuilds` is pnpm 11+, the list is pnpm 10.
+allowBuilds:
+  esbuild: true
+onlyBuiltDependencies:
+  - esbuild

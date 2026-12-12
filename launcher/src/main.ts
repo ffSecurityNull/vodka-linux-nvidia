@@ -77,6 +77,8 @@ import type {
   UpdateInfo,
   UpdateProgress,
   Values,
+  LinuxEnvironment,
+  LinuxOptions,
 } from './types'
 import './theme.css'
 import './style.css'
@@ -127,6 +129,13 @@ let boot: Bootstrap
 let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
+/** `linux` when the launcher runs natively on Linux (vodka.exe through Proton). */
+let platform = 'windows'
+let linuxEnv: LinuxEnvironment | undefined
+let linuxEnvLoading = false
+let vodkaInstalling = false
+
+const isLinux = (): boolean => platform === 'linux'
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -1060,10 +1069,23 @@ function renderFirstRunSetup(): string {
           <div class="step-copy">
             <strong>Locate vodka.exe</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
+              step2Done
+                ? config.paths.larpExe
+                : pathStates.larpExe.state === 'error'
+                  ? pathStates.larpExe.detail
+                  : isLinux()
+                    ? t('Download the latest release (verified), or browse to an extracted vodka-win64.zip')
+                    : 'Found automatically when placed beside the launcher',
             )}</small>
           </div>
-          <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
+          ${
+            isLinux() && !step2Done
+              ? `<button type="button" class="btn primary sm" data-action="install-vodka"${vodkaInstalling ? ' disabled' : ''}>
+                  ${icons.download}<span>${esc(vodkaInstalling ? t('Downloading…') : t('Download'))}</span>
+                </button>`
+              : ''
+          }
+          <button type="button" class="btn ${step2Done ? 'sm' : step1Done && !isLinux() ? 'primary sm' : 'sm'}" data-pick="larpExe">
             ${icons.folder}<span>${step2Done ? 'Change' : 'Browse'}</span>
           </button>
         </li>
@@ -2173,7 +2195,7 @@ function drawSettingsTabContent(): void {
   // Update Reset Tab button label/visibility
   const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
   if (resetBtn) {
-    resetBtn.hidden = settingsTab === 'game'
+    resetBtn.hidden = settingsTab === 'game' || settingsTab === 'linux'
   }
 
   if (settingsTab === 'graphics') {
@@ -2206,6 +2228,11 @@ function drawSettingsTabContent(): void {
     return
   }
 
+  if (settingsTab === 'linux') {
+    host.innerHTML = renderLinuxTab()
+    return
+  }
+
   if (settingsTab === 'game') {
     host.innerHTML = `
       <div class="flat-rows">
@@ -2216,7 +2243,7 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-          <div class="setting-row">
+          ${isLinux() ? '' : `<div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
@@ -2226,7 +2253,7 @@ function drawSettingsTabContent(): void {
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
             </div>
-          </div>
+          </div>`}
         </div>
       </div>`
     updateChrome()
@@ -2322,12 +2349,191 @@ function drawSettingsTabContent(): void {
     ${sections || `<div class="empty-state">No advanced settings match “${esc(search.trim())}”.</div>`}`
 }
 
+function visibleSettingsTabs(): typeof settingsTabs {
+  return isLinux() ? [...settingsTabs, { id: 'linux', label: 'Linux' }] : settingsTabs
+}
+
+/* ============================================================================
+ * Linux & Proton
+ * ============================================================================ */
+
+async function refreshLinuxEnv(redraw = true): Promise<void> {
+  if (!isLinux() || linuxEnvLoading) return
+  linuxEnvLoading = true
+  try {
+    linuxEnv = await invoke<LinuxEnvironment>('linux_environment')
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    linuxEnvLoading = false
+    if (redraw && tab === 'Settings' && settingsTab === 'linux') drawSettingsTabContent()
+  }
+}
+
+function linuxRow(key: string, label: string, desc: string, control: string, modified = false, dimmed = false): string {
+  return `
+    <div class="setting-row ${modified ? 'is-modified' : ''} ${dimmed ? 'is-dimmed' : ''}" data-row-key="linux-${esc(key)}">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="linux-${esc(key)}">${esc(t(label))}</label>
+          <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
+        </div>
+        <p class="setting-desc">${esc(t(desc))}</p>
+      </div>
+      <div class="setting-control-cell${control.includes('select') || control.includes('type="text"') ? ' wide' : ''}">${control}</div>
+    </div>`
+}
+
+function linuxToggle(key: keyof LinuxOptions, label: string, desc: string, disabled = false): string {
+  const on = Boolean(config.linux[key])
+  return linuxRow(
+    key,
+    label,
+    desc,
+    `<label class="switch">
+      <input id="linux-${key}" type="checkbox" data-linux="${key}"${on ? ' checked' : ''}${disabled ? ' disabled' : ''}>
+      <span class="switch-track"></span>
+    </label>`,
+    false,
+    disabled,
+  )
+}
+
+function renderLinuxTab(): string {
+  if (!linuxEnv) {
+    if (!linuxEnvLoading) void refreshLinuxEnv()
+    return `<div class="empty-state">${esc(t('Looking for Proton builds…'))}</div>`
+  }
+  const env = linuxEnv
+  const autoRunner = env.runners.find(r => r.id === env.auto)
+  const options = [
+    `<option value="auto"${config.linux.runner === 'auto' ? ' selected' : ''}>${esc(t('Auto'))}${autoRunner ? ` · ${esc(autoRunner.label)}` : ''}</option>`,
+    ...env.runners.map(
+      r => `<option value="${esc(r.id)}"${config.linux.runner === r.id ? ' selected' : ''}>${esc(r.label)}</option>`,
+    ),
+  ]
+  const missingSaved = config.linux.runner !== 'auto' && !env.runners.some(r => r.id === config.linux.runner)
+  const runnerDesc = !env.runners.length
+    ? 'No Proton found. Install proton-cachyos and umu-launcher (PC Setup can do it), or GE-Proton with ProtonUp-Qt.'
+    : missingSaved
+      ? 'The saved Proton build is gone; Auto is used.'
+      : 'Runs vodka.exe: Wine for the Windows parts, vkd3d-proton for Direct3D 12, dxvk-nvapi for DLSS and Reflex. Auto prefers proton-cachyos, then the newest GE-Proton.'
+  const runnerSelect = `
+    <div class="select-wrap">
+      <select id="linux-runner" class="select-native" data-linux="runner">${options.join('')}</select>
+      <span class="select-chevron">${icons.chevron}</span>
+    </div>`
+  const prefixValue = config.linux.prefix
+  const prefixRow = `
+    <div class="setting-row is-path-row" data-row-key="linux-prefix">
+      <div class="setting-path-head">
+        <div class="setting-info">
+          <div class="setting-label-row">
+            <label class="setting-label" for="linux-prefix">${esc(t('Wine Prefix Folder'))}</label>
+          </div>
+          <p class="setting-desc">${esc(t('Where Proton keeps VODKA\'s Windows environment (drive_c, registry). Empty uses the default.'))}</p>
+        </div>
+      </div>
+      <div class="path-input-group">
+        <input class="input" id="linux-prefix" data-linux="prefix" spellcheck="false"
+          value="${esc(prefixValue)}" placeholder="${esc(env.defaultPrefix)}" title="${esc(prefixValue || env.defaultPrefix)}">
+        ${prefixValue ? `<button type="button" class="btn sm icon-only ghost" data-action="linux-prefix-clear" title="${esc(t('Use the default'))}" aria-label="${esc(t('Use the default'))}">${icons.close}</button>` : ''}
+        <button type="button" class="btn sm" data-action="linux-prefix-pick">${icons.folder}<span>${esc(t('Browse'))}</span></button>
+        <button type="button" class="btn sm" data-action="open-prefix">${icons.folder}<span>${esc(t('Open'))}</span></button>
+      </div>
+    </div>`
+  const envRow = `
+    <div class="setting-row is-path-row" data-row-key="linux-extraEnv">
+      <div class="setting-path-head">
+        <div class="setting-info">
+          <div class="setting-label-row">
+            <label class="setting-label" for="linux-extraEnv">${esc(t('Extra Environment'))}</label>
+          </div>
+          <p class="setting-desc">${esc(t('KEY=VALUE pairs separated by spaces, passed to Proton and the game. They win over the launcher\'s defaults (e.g. VKD3D_CONFIG=dxr DXVK_NVAPI_LOG_LEVEL=info).'))}</p>
+        </div>
+      </div>
+      <div class="path-input-group">
+        <input class="input" id="linux-extraEnv" data-linux="extraEnv" spellcheck="false" autocomplete="off"
+          value="${esc(config.linux.extraEnv)}" placeholder="VKD3D_CONFIG=…">
+      </div>
+    </div>`
+  return `
+    <div class="adv-search-row">
+      <p class="setting-desc linux-summary">${esc(env.distro)} · ${esc(t('{0} Proton build(s) found', env.runners.length))}${env.umu ? ' · umu-launcher' : ''}${env.ntsync ? ' · NTSYNC' : ''}</p>
+      <button type="button" class="btn sm ghost" data-action="linux-refresh"${linuxEnvLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('Rescan'))}</span></button>
+    </div>
+    <div class="flat-rows">
+      ${linuxRow('runner', 'Proton Build', runnerDesc, runnerSelect, config.linux.runner !== 'auto')}
+      ${linuxToggle('useUmu', 'Use umu-launcher', env.umu ? 'Starts Proton inside the Steam Linux Runtime, as Steam does (most compatible). Off: Proton runs directly on your system libraries.' : 'umu-launcher is not installed: Proton runs directly. Install it for the Steam Linux Runtime (CachyOS: sudo pacman -S umu-launcher).', !env.umu)}
+      ${linuxToggle('ntsync', 'NTSYNC', env.ntsync ? 'Windows synchronization in the kernel: more even frame times for a game with this many threads.' : 'Not available on this kernel (or /dev/ntsync is not readable): Proton uses fsync. PC Setup can load the module.')}
+      ${linuxToggle('gamemode', 'Performance Mode', env.gamemode ? 'Runs the game through GameMode (or CachyOS game-performance): performance CPU governor while playing.' : 'GameMode is not installed (PC Setup can install it).', !env.gamemode)}
+      ${linuxToggle('nvapi', 'DLSS & Reflex (NVAPI)', 'Lets the game see the NVIDIA card through dxvk-nvapi: needed for DLSS, DLSS Frame Generation and Reflex. Turn off only to test.')}
+      ${linuxRow(
+        'shaderCacheGb',
+        'NVIDIA Shader Cache',
+        'Size of the NVIDIA driver\'s pipeline cache for vkd3d-proton. The default 1 GB is too small for this game and causes stutter after every start.',
+        `<div class="num-wrap has-unit">
+          <input id="linux-shaderCacheGb" class="input" type="number" data-linux="shaderCacheGb" min="1" max="64" step="1" value="${config.linux.shaderCacheGb}">
+          <span class="num-unit">GB</span>
+        </div>`,
+        config.linux.shaderCacheGb !== 10,
+      )}
+      ${linuxToggle('mangohud', 'MangoHud', env.mangohud ? 'Shows MangoHud\'s overlay (FPS, frame time, CPU/GPU load). VODKA\'s own F9 overlay works too.' : 'MangoHud is not installed.', !env.mangohud)}
+      ${linuxToggle('protonLog', 'Proton Log', 'Writes Proton\'s own log (steam-*.log) into the launcher\'s logs folder. Slower: turn on only to report a problem.')}
+      ${prefixRow}
+      ${envRow}
+    </div>`
+}
+
+async function handleLinuxInput(target: HTMLInputElement | HTMLSelectElement): Promise<void> {
+  const key = target.dataset.linux as keyof LinuxOptions
+  const previous = structuredClone(config.linux)
+  if (target instanceof HTMLInputElement && target.type === 'checkbox') {
+    Object.assign(config.linux, { [key]: target.checked })
+  } else if (key === 'shaderCacheGb') {
+    const value = Number(target.value)
+    if (!Number.isInteger(value) || value < 1 || value > 64) {
+      target.value = String(config.linux.shaderCacheGb)
+      setNotice(t('Enter a size between 1 and 64 GB.'), true)
+      return
+    }
+    config.linux.shaderCacheGb = value
+  } else {
+    Object.assign(config.linux, { [key]: target.value.trim() })
+  }
+  try {
+    await saveConfig('Linux')
+  } catch {
+    config.linux = previous
+  }
+  if (tab === 'Settings' && settingsTab === 'linux') refreshSettingsViewPreservingFocus()
+}
+
+async function installVodka(): Promise<void> {
+  if (vodkaInstalling) return
+  vodkaInstalling = true
+  setNotice(t('Downloading VODKA from GitHub Releases (SHA-256 verified)…'))
+  renderPane()
+  try {
+    const exe = await invoke<string>('install_vodka', { dir: null })
+    await changePath('larpExe', exe)
+    setNotice(t('VODKA installed in {0}. Next: install the runtimes (DLSS, Streamline, FSR, SDL3) in the Runtimes tab.', exe), false, [
+      { label: t('Open Runtimes'), action: 'goto-runtimes', primary: true },
+    ])
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    vodkaInstalling = false
+    renderPane()
+  }
+}
+
 function renderSettings(): string {
   return `
     <div class="settings-shell">
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="Settings categories">
-          ${settingsTabs
+          ${visibleSettingsTabs()
             .map(
               item => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
             )
@@ -3396,7 +3602,11 @@ async function applyAllSetupFixes(): Promise<void> {
   for (const check of fixable) await applySetupFix(check.id)
   await refreshSetup()
   const reboot = fixable.some(c => c.reboot)
-  setNotice(reboot ? 'Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.' : 'Recommended fixes applied.')
+  setNotice(
+    reboot
+      ? 'Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.'
+      : t('Recommended fixes applied.'),
+  )
 }
 
 function renderSetupRow(check: SetupCheck): string {
@@ -3669,6 +3879,35 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'install-vodka':
+      await installVodka()
+      break
+    case 'goto-runtimes':
+      setNotice()
+      selectTab('Runtimes')
+      break
+    case 'linux-refresh':
+      linuxEnv = undefined
+      drawSettingsTabContent()
+      await refreshLinuxEnv()
+      break
+    case 'open-prefix':
+      await invoke<void>('open_prefix', { config })
+      break
+    case 'linux-prefix-clear':
+      config.linux.prefix = ''
+      await saveConfig('Wine prefix: default')
+      drawSettingsTabContent()
+      break
+    case 'linux-prefix-pick': {
+      const chosen = await open({ title: t('Wine Prefix Folder'), directory: true, multiple: false })
+      if (typeof chosen === 'string') {
+        config.linux.prefix = chosen
+        await saveConfig('Wine prefix')
+        drawSettingsTabContent()
+      }
+      break
+    }
     case 'open-link':
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break
@@ -3807,7 +4046,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   updateChecking = true
   drawUpdateUi()
   try {
-    const info = await invoke<UpdateInfo>('check_update')
+    const info = await invoke<UpdateInfo>('check_update', { larpExe: config.paths.larpExe || null })
     updateInfo = info
     if (info.updateAvailable) {
       updateDismissed = false
@@ -3991,6 +4230,8 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.linux) {
+      void handleLinuxInput(target)
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
         | 'nativeAim'
@@ -4434,6 +4675,9 @@ async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  platform = boot.platform ?? 'windows'
+  document.documentElement.dataset.platform = platform
+  if (isLinux()) void refreshLinuxEnv(false)
   setLanguage(config.language)
   syncShellTranslations()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
@@ -4483,6 +4727,11 @@ async function main(): Promise<void> {
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
+      if (vodkaInstalling) {
+        const pct = payload.total ? ` ${Math.floor((payload.bytes / payload.total) * 100)}%` : ''
+        setNotice(`${payload.message}${pct}`)
+        return
+      }
       updateProgress = payload
       drawUpdateUi()
     }),

@@ -19,5 +19,14 @@ tauri-plugin-dialog = "2"
 tempfile = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
+
+[profile.release]
+# A small, quick-starting launcher: one optimized unit, no debug symbols.
+lto = "thin"
+codegen-units = 1
+strip = true
