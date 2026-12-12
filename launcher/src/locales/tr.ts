@@ -1,4 +1,5 @@
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (düzenlendiğinde oluşturulacak)",
   " Your previous VODKA saves were kept in {0}.": " Önceki VODKA kayıtlarınız şu konumda saklandı: {0}.",
   "+ Add": "+ Ekle",

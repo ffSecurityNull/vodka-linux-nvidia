@@ -84,3 +84,13 @@ export function t(source: string, ...args: (string | number)[]): string {
     return language === 'ar' && value !== '' ? '\u2068' + value + '\u2069' : String(value)
   })
 }
+
+/**
+ * Text of the Linux-only screens (the Linux settings tab, Proton messages).
+ * Same lookup as {@link t}; kept apart so the catalog test does not require
+ * every language to translate screens only the Linux build shows. Languages
+ * without a translation show the English text.
+ */
+export function lt(source: string, ...args: (string | number)[]): string {
+  return t(source, ...args)
+}

@@ -1,6 +1,7 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (편집 시 자동 생성됨)",
   " Your previous VODKA saves were kept in {0}.": " 기존 VODKA 세이브는 {0}에 보관되었습니다.",
   "+ Add": "+ 추가",

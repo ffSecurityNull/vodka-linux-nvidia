@@ -1,6 +1,7 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Linux": "Linux",
   " (may ask for admin rights).": "（可能需要管理員許可權）。",
   " (will be created on edit)": "（修改後將自動建立）",
   " Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": " 請在 Windows 所在磁碟騰出 20 GB 以上空間（或在另一塊 SSD 上新增頁面檔案），並關閉瀏覽器等佔用較高的程式。",

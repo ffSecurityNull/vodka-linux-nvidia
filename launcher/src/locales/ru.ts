@@ -1,5 +1,6 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (будет создан при изменении)",
   " Your previous VODKA saves were kept in {0}.": " Предыдущие сохранения VODKA находятся в {0}.",
   "+ Add": "+ Добавить",

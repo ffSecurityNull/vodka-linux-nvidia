@@ -1,4 +1,5 @@
 export default {
+  "Linux": "Linux",
   // Linux & Proton (native Linux launcher)
   "Looking for Proton builds…": "Buscando versiones de Proton…",
   "Wine Prefix Folder": "Carpeta del prefijo de Wine",

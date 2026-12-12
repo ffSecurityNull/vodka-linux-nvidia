@@ -1,4 +1,5 @@
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (wird beim Bearbeiten erstellt)",
   " Your previous VODKA saves were kept in {0}.": " Deine bisherigen VODKA-Spielstände bleiben in {0} erhalten.",
   "+ Add": "+ Hinzufügen",

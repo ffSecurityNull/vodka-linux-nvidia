@@ -1,4 +1,5 @@
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (será criado ao editar)",
   " Your previous VODKA saves were kept in {0}.": " Seus saves anteriores do VODKA foram mantidos em {0}.",
   "+ Add": "+ Adicionar",

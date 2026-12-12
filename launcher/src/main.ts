@@ -32,7 +32,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import { getLanguage, LAUNCHER_LANGUAGES, lt, setLanguage, t } from './i18n'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -2418,7 +2418,7 @@ function linuxToggle(key: keyof LinuxOptions, label: string, desc: string, disab
 function renderLinuxTab(): string {
   if (!linuxEnv) {
     if (!linuxEnvLoading) void refreshLinuxEnv()
-    return `<div class="empty-state">${esc(t('Looking for Proton builds…'))}</div>`
+    return `<div class="empty-state">${esc(lt('Looking for Proton builds…'))}</div>`
   }
   const env = linuxEnv
   const autoRunner = env.runners.find(r => r.id === env.auto)
@@ -2445,17 +2445,17 @@ function renderLinuxTab(): string {
       <div class="setting-path-head">
         <div class="setting-info">
           <div class="setting-label-row">
-            <label class="setting-label" for="linux-prefix">${esc(t('Wine Prefix Folder'))}</label>
+            <label class="setting-label" for="linux-prefix">${esc(lt('Wine Prefix Folder'))}</label>
           </div>
-          <p class="setting-desc">${esc(t('Where Proton keeps VODKA\'s Windows environment (drive_c, registry). Empty uses the default.'))}</p>
+          <p class="setting-desc">${esc(lt('Where Proton keeps VODKA\'s Windows environment (drive_c, registry). Empty uses the default.'))}</p>
         </div>
       </div>
       <div class="path-input-group">
         <input class="input" id="linux-prefix" data-linux="prefix" spellcheck="false"
           value="${esc(prefixValue)}" placeholder="${esc(env.defaultPrefix)}" title="${esc(prefixValue || env.defaultPrefix)}">
-        ${prefixValue ? `<button type="button" class="btn sm icon-only ghost" data-action="linux-prefix-clear" title="${esc(t('Use the default'))}" aria-label="${esc(t('Use the default'))}">${icons.close}</button>` : ''}
+        ${prefixValue ? `<button type="button" class="btn sm icon-only ghost" data-action="linux-prefix-clear" title="${esc(lt('Use the default'))}" aria-label="${esc(lt('Use the default'))}">${icons.close}</button>` : ''}
         <button type="button" class="btn sm" data-action="linux-prefix-pick">${icons.folder}<span>${esc(t('Browse'))}</span></button>
-        <button type="button" class="btn sm" data-action="open-prefix">${icons.folder}<span>${esc(t('Open'))}</span></button>
+        <button type="button" class="btn sm" data-action="open-prefix">${icons.folder}<span>${esc(lt('Open'))}</span></button>
       </div>
     </div>`
   const envRow = `
@@ -2463,9 +2463,9 @@ function renderLinuxTab(): string {
       <div class="setting-path-head">
         <div class="setting-info">
           <div class="setting-label-row">
-            <label class="setting-label" for="linux-extraEnv">${esc(t('Extra Environment'))}</label>
+            <label class="setting-label" for="linux-extraEnv">${esc(lt('Extra Environment'))}</label>
           </div>
-          <p class="setting-desc">${esc(t('KEY=VALUE pairs separated by spaces, passed to Proton and the game. They win over the launcher\'s defaults (e.g. VKD3D_CONFIG=dxr DXVK_NVAPI_LOG_LEVEL=info).'))}</p>
+          <p class="setting-desc">${esc(lt('KEY=VALUE pairs separated by spaces, passed to Proton and the game. They win over the launcher\'s defaults (e.g. VKD3D_CONFIG=dxr DXVK_NVAPI_LOG_LEVEL=info).'))}</p>
         </div>
       </div>
       <div class="path-input-group">
@@ -2475,8 +2475,8 @@ function renderLinuxTab(): string {
     </div>`
   return `
     <div class="adv-search-row">
-      <p class="setting-desc linux-summary">${esc(env.distro)} · ${esc(t('{0} Proton build(s) found', env.runners.length))}${env.umu ? ' · umu-launcher' : ''}${env.ntsync ? ' · NTSYNC' : ''}</p>
-      <button type="button" class="btn sm ghost" data-action="linux-refresh"${linuxEnvLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('Rescan'))}</span></button>
+      <p class="setting-desc linux-summary">${esc(env.distro)} · ${esc(lt('{0} Proton build(s) found', env.runners.length))}${env.umu ? ' · umu-launcher' : ''}${env.ntsync ? ' · NTSYNC' : ''}</p>
+      <button type="button" class="btn sm ghost" data-action="linux-refresh"${linuxEnvLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(lt('Rescan'))}</span></button>
     </div>
     <div class="flat-rows">
       ${linuxRow('runner', 'Proton Build', runnerDesc, runnerSelect, config.linux.runner !== 'auto')}
@@ -2510,7 +2510,7 @@ async function handleLinuxInput(target: HTMLInputElement | HTMLSelectElement): P
     const value = Number(target.value)
     if (!Number.isInteger(value) || value < 1 || value > 64) {
       target.value = String(config.linux.shaderCacheGb)
-      setNotice(t('Enter a size between 1 and 64 GB.'), true)
+      setNotice(lt('Enter a size between 1 and 64 GB.'), true)
       return
     }
     config.linux.shaderCacheGb = value
@@ -2528,13 +2528,13 @@ async function handleLinuxInput(target: HTMLInputElement | HTMLSelectElement): P
 async function installVodka(): Promise<void> {
   if (vodkaInstalling) return
   vodkaInstalling = true
-  setNotice(t('Downloading VODKA from GitHub Releases (SHA-256 verified)…'))
+  setNotice(lt('Downloading VODKA from GitHub Releases (SHA-256 verified)…'))
   renderPane()
   try {
     const exe = await invoke<string>('install_vodka', { dir: null })
     await changePath('larpExe', exe)
-    setNotice(t('VODKA installed in {0}. Next: install the runtimes (DLSS, Streamline, FSR, SDL3) in the Runtimes tab.', exe), false, [
-      { label: t('Open Runtimes'), action: 'goto-runtimes', primary: true },
+    setNotice(lt('VODKA installed in {0}. Next: install the runtimes (DLSS, Streamline, FSR, SDL3) in the Runtimes tab.', exe), false, [
+      { label: lt('Open Runtimes'), action: 'goto-runtimes', primary: true },
     ])
   } catch (error) {
     setNotice(error, true)
@@ -3922,7 +3922,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       drawSettingsTabContent()
       break
     case 'linux-prefix-pick': {
-      const chosen = await open({ title: t('Wine Prefix Folder'), directory: true, multiple: false })
+      const chosen = await open({ title: lt('Wine Prefix Folder'), directory: true, multiple: false })
       if (typeof chosen === 'string') {
         config.linux.prefix = chosen
         await saveConfig('Wine prefix')

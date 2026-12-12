@@ -1,6 +1,7 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (sera créé lors de la modification)",
   " Your previous VODKA saves were kept in {0}.": " Vos anciennes sauvegardes VODKA ont été conservées dans {0}.",
   "+ Add": "+ Ajouter",

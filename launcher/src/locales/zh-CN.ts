@@ -1,5 +1,6 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": "（修改后将自动创建）",
   " Your previous VODKA saves were kept in {0}.": " 之前的 VODKA 存档已保留在 {0}。",
   "+ Add": "+ 添加",

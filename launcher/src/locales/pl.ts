@@ -1,4 +1,5 @@
 export default {
+  "Linux": "Linux",
   " (will be created on edit)": " (powstanie przy edycji)",
   " Your previous VODKA saves were kept in {0}.": " Poprzednie zapisy gry z VODKA zachowano w folderze {0}.",
   "+ Add": "+ Dodaj",

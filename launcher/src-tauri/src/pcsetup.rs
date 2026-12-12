@@ -619,6 +619,13 @@ const GAME_FILES: &[(&str, &str)] = &[
     (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
 ];
 
+/// A file of [`GAME_FILES`] under `game_dir`. The paths are written with `\`:
+/// split them so that Linux, where `\` is a plain character of a file name,
+/// finds the files too.
+fn game_file(game_dir: &Path, relative: &str) -> PathBuf {
+    relative.split('\\').fold(game_dir.to_path_buf(), |dir, part| dir.join(part))
+}
+
 fn check_game_files(game_dir: &Path) -> Check {
     use crate::config::GAME_EXE;
     use std::io::Read;
@@ -639,11 +646,9 @@ fn check_game_files(game_dir: &Path) -> Check {
             format!("Could not read a valid header from {GAME_EXE}. Check the game folder and verify the executable."),
         );
     }
-    // The paths are written with `\`: split them so that Linux, where `\` is
-    // a plain character of a file name, finds the files too.
     let missing: Vec<&str> = GAME_FILES
         .iter()
-        .filter(|(p, _)| !p.split('\\').fold(game_dir.to_path_buf(), |dir, part| dir.join(part)).is_file())
+        .filter(|(p, _)| !game_file(game_dir, p).is_file())
         .map(|(_, l)| *l)
         .collect();
     if missing.is_empty() {
@@ -1378,7 +1383,7 @@ mod tests {
         assert_eq!(check_game_files(Path::new("")).status, Status::Info);
         let temp = tempfile::tempdir().unwrap();
         for (relative, _) in GAME_FILES {
-            let file = temp.path().join(relative);
+            let file = game_file(temp.path(), relative);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, b"fixture").unwrap();
         }
@@ -1392,7 +1397,7 @@ mod tests {
         header[..2].copy_from_slice(b"MZ");
         fs::write(exe, header).unwrap();
         assert_eq!(check_game_files(temp.path()).status, Status::Ok);
-        fs::remove_file(temp.path().join(GAME_FILES[0].0)).unwrap();
+        fs::remove_file(game_file(temp.path(), GAME_FILES[0].0)).unwrap();
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
