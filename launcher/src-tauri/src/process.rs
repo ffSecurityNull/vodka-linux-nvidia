@@ -428,8 +428,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+    } else if !cfg!(target_os = "linux")
+        // Under Proton the unlocker fails its adapter check, loops on
+        // CreateCubinComputeShader and leaks VRAM until the driver resets.
+        && let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
     {
         child.env("LARP_MFG_UNLOCKER", mfg);
         // VODKA already configures the unlocker: keep its first-launch menu closed.
@@ -584,6 +586,92 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                 break;
             }
         }
+    }
+}
+
+/// `text` without terminal color codes (`ESC [ ... letter`).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Sends the lines written to `path` as they arrive, until `stop` is set
+/// (then the rest). Under Proton `vodka.exe` writes its output there (see
+/// `linux::wrap`), so its progress and fault lines reach the launcher.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tail_file(path: &Path, output: mpsc::Sender<Line>, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let mut at = 0u64;
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let stopping = stop.load(std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut file) = File::open(path) {
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if len < at {
+                at = 0;
+            }
+            if len > at && file.seek(SeekFrom::Start(at)).is_ok() {
+                let mut bytes = Vec::new();
+                if file.take(len - at).read_to_end(&mut bytes).is_ok() {
+                    at += bytes.len() as u64;
+                    pending.extend_from_slice(&bytes);
+                }
+            }
+        }
+        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            let text = strip_ansi(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']));
+            if output.send(Line { source: "vodka", text }).is_err() {
+                return;
+            }
+        }
+        if stopping {
+            if !pending.is_empty() {
+                let text = strip_ansi(String::from_utf8_lossy(&pending).trim_end_matches(['\n', '\r']));
+                let _ = output.send(Line { source: "vodka", text });
+            }
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Before a Linux run: Microsoft's `d3dcompiler_47` in the prefix, without
+/// which VODKA turns ray tracing off and the world is dark (`linux.rs`).
+#[cfg(target_os = "linux")]
+fn ensure_linux_prefix(config: &Config, output: &mut Output) {
+    use crate::linux::{self as lx, Compiler};
+    let Ok(state) = lx::compiler(config) else { return };
+    if state == Compiler::Native {
+        return;
+    }
+    if lx::which("winetricks").is_none() {
+        output.note(
+            "Warning: the Proton prefix has no Microsoft d3dcompiler_47.dll, and winetricks is not installed to add it. \
+             Without it VODKA turns ray tracing off and the world draws dark. Install winetricks \
+             (CachyOS/Arch: sudo pacman -S winetricks), then PC Setup -> Fix.",
+        );
+        return;
+    }
+    if state == Compiler::NoPrefix {
+        output.message("Creating the Proton prefix (first start only, about a minute)…");
+    }
+    output.message("Installing Microsoft's d3dcompiler_47 into the prefix (once)…");
+    match lx::install_d3dcompiler(config) {
+        Ok(()) => output.note("Installed Microsoft's d3dcompiler_47.dll into the Proton prefix."),
+        Err(error) => output.note(format!("Warning: could not install d3dcompiler_47 ({error:#}). The world may draw dark; see PC Setup.")),
     }
 }
 
@@ -783,6 +871,10 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
+        #[cfg(target_os = "linux")]
+        if matches!(kind, Kind::Play | Kind::Shaders) {
+            ensure_linux_prefix(config, output);
+        }
         let report = self.execute(first, config, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
@@ -820,8 +912,9 @@ impl Runner {
         #[cfg(not(target_os = "linux"))]
         let _ = config;
         #[cfg(target_os = "linux")]
-        let (mut command, proton) = {
-            let mut launch = crate::linux::wrap(&command, config)?;
+        let (mut command, proton, console_log) = {
+            let log = output.logs_dir.join("vodka-console.log");
+            let mut launch = crate::linux::wrap(&command, config, Some(&log))?;
             crate::linux::set_log_dir(&mut launch.command, &output.logs_dir);
             output.note(format!(
                 "Proton: {} • prefix {}",
@@ -832,7 +925,10 @@ impl Runner {
                 output.message("Creating the Proton prefix (first start only, about a minute)…");
                 output.note("First start: Proton is creating the Wine prefix. This happens once.");
             }
-            (launch.command, Some((launch.runner, launch.prefix)))
+            if let Some(log) = &launch.console_log {
+                output.note(format!("vodka.exe output: {}", log.display()));
+            }
+            (launch.command, Some((launch.runner, launch.prefix)), launch.console_log)
         };
         #[cfg(not(target_os = "linux"))]
         let mut command = command;
@@ -871,6 +967,13 @@ impl Runner {
         }
         let (send, receive) = mpsc::channel();
         let error_send = send.clone();
+        #[cfg(target_os = "linux")]
+        let tail_stop = console_log.map(|path| {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (flag, lines) = (stop.clone(), send.clone());
+            thread::spawn(move || tail_file(&path, lines, flag));
+            stop
+        });
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
@@ -953,6 +1056,10 @@ impl Runner {
             if disconnected && exit.is_none() {
                 thread::sleep(Duration::from_millis(60));
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(stop) = tail_stop {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         {
             let mut active = self.active.lock().unwrap();
@@ -1060,13 +1167,13 @@ fn diagnose_linux(kind: Kind, code: Option<i32>, tail: &str) -> Option<String> {
         || lower.contains("vk_error_device_lost")
     {
         return Some(
-            "The GPU device was lost (vkd3d-proton DEVICE_LOST): update the NVIDIA driver, use Series S on 8 GB cards, turn off Frame Generation / MFG-Unlocker, and close the browser. Turn on the Proton log in Settings -> Linux and check logs for details."
+            "The GPU device was lost (vkd3d-proton DEVICE_LOST): keep LARP_COMPACT_TEXTURES=0 (the Linux default on NVIDIA; check Extra Environment does not override it), use Series S on 8 GB cards, and close the browser. Add VKD3D_CONFIG=no_descriptor_heap,fault to Extra Environment and look at vodka-console.log in Open Logs Folder."
                 .into(),
         );
     }
     if lower.contains("unhandled page fault") && hex.is_none_or(|c| c < 0x100) {
         return Some(format!(
-            "{} crashed inside Wine (unhandled page fault). Try another Proton build in Settings -> Linux (proton-cachyos or the newest GE-Proton), turn off MFG-Unlocker, and check logs.",
+            "{} crashed inside Wine (unhandled page fault). Use GE-Proton11-13 (the tested build) in Settings -> Linux and check vodka-console.log in Open Logs Folder.",
             kind.label()
         ));
     }
@@ -1075,13 +1182,13 @@ fn diagnose_linux(kind: Kind, code: Option<i32>, tail: &str) -> Option<String> {
         // graphics settings) means nothing under Proton.
         if kind == Kind::Shaders {
             return Some(
-                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update the NVIDIA driver, try another Proton build in Settings -> Linux, and close other heavy apps."
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update the NVIDIA driver, use GE-Proton11-13 (the tested build) in Settings -> Linux, and close other heavy apps."
                     .into(),
             );
         }
         if !(lower.contains("+0x2215c35") || lower.contains("+0x23cf683")) {
             return Some(
-                "Crash (0xC0000005 access violation): turn off Built-in MFG-Unlocker (Settings -> Upscaling), try another Proton build in Settings -> Linux, check that RAM + swap is at least 32 GB (PC Setup), and look at crashes.log in Open Logs Folder."
+                "Crash (0xC0000005 access violation): use GE-Proton11-13 (the tested build) in Settings -> Linux, check that RAM + swap is at least 32 GB (PC Setup), and look at vodka-console.log in Open Logs Folder."
                     .into(),
             );
         }

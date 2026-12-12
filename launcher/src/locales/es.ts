@@ -1,6 +1,7 @@
 export default {
   "Linux": "Linux",
   // Linux & Proton (native Linux launcher)
+  "Not available on Linux: under Proton the unlocker fails and crashes the NVIDIA driver. Use FSR or XeSS frame generation.": "No disponible en Linux: bajo Proton el unlocker falla y hace caer el driver de NVIDIA. Usá la generación de frames de FSR o XeSS.",
   "Looking for Proton builds…": "Buscando versiones de Proton…",
   "Wine Prefix Folder": "Carpeta del prefijo de Wine",
   "Where Proton keeps VODKA's Windows environment (drive_c, registry). Empty uses the default.": "Donde Proton guarda el entorno Windows de VODKA (drive_c, registro). Vacío usa la carpeta predeterminada.",
@@ -11,9 +12,9 @@ export default {
   "{0} Proton build(s) found": "{0} versión(es) de Proton encontradas",
   "Rescan": "Volver a buscar",
   "Proton Build": "Versión de Proton",
-  "No Proton found. Install proton-cachyos and umu-launcher (PC Setup can do it), or GE-Proton with ProtonUp-Qt.": "No se encontró Proton. Instalá proton-cachyos y umu-launcher (lo puede hacer Configuración PC) o GE-Proton con ProtonUp-Qt.",
+  "No Proton found. Install GE-Proton11-13 (PC Setup can download it, or use ProtonUp-Qt) and umu-launcher.": "No se encontró Proton. Instalá GE-Proton11-13 (lo puede bajar Configuración PC, o usá ProtonUp-Qt) y umu-launcher.",
   "The saved Proton build is gone; Auto is used.": "La versión de Proton guardada ya no está; se usa Automático.",
-  "Runs vodka.exe: Wine for the Windows parts, vkd3d-proton for Direct3D 12, dxvk-nvapi for DLSS and Reflex. Auto prefers proton-cachyos, then the newest GE-Proton.": "Ejecuta vodka.exe: Wine para la parte de Windows, vkd3d-proton para Direct3D 12 y dxvk-nvapi para DLSS y Reflex. Automático prefiere proton-cachyos y después el GE-Proton más nuevo.",
+  "Runs vodka.exe: Wine for the Windows parts, vkd3d-proton for Direct3D 12, dxvk-nvapi for DLSS and Reflex. Auto prefers GE-Proton11-13 (the tested build), then the newest GE-Proton.": "Ejecuta vodka.exe: Wine para la parte de Windows, vkd3d-proton para Direct3D 12 y dxvk-nvapi para DLSS y Reflex. Automático prefiere GE-Proton11-13 (la versión probada) y después el GE-Proton más nuevo.",
   "Use umu-launcher": "Usar umu-launcher",
   "Starts Proton inside the Steam Linux Runtime, as Steam does (most compatible). Off: Proton runs directly on your system libraries.": "Inicia Proton dentro del Steam Linux Runtime, como hace Steam (lo más compatible). Apagado: Proton corre directo con las bibliotecas del sistema.",
   "umu-launcher is not installed: Proton runs directly. Install it for the Steam Linux Runtime (CachyOS: sudo pacman -S umu-launcher).": "umu-launcher no está instalado: Proton corre directo. Instalalo para usar el Steam Linux Runtime (CachyOS: sudo pacman -S umu-launcher).",

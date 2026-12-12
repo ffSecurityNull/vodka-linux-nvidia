@@ -671,6 +671,13 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         write_atomic_file(&dest, &bytes)?;
     }
     if !new_shader_files.is_empty() {
+        // The shader files of this release, for PC Setup's foreign-file check.
+        let mut names: Vec<String> = new_shader_files.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+        names.sort();
+        let _ = write_atomic_file(
+            &install_dir.join(crate::pcsetup::INSTALLED_SHADERS),
+            (names.join("\n") + "\n").as_bytes(),
+        );
         let shader_dir = install_dir.join("shader-replace");
         if let Ok(read_dir) = fs::read_dir(&shader_dir) {
             for entry in read_dir.flatten() {

@@ -175,14 +175,31 @@ fn version_score(name: &str) -> u32 {
     major * 1000 + minor
 }
 
-/// The preference among Proton builds for this layer, highest first.
+/// The Proton build VODKA was tested with on Linux: its vkd3d-proton
+/// (v3.1-83) is the version VODKA's runtime names, and with Microsoft's
+/// `d3dcompiler_47` in the prefix the game draws and lights correctly on an
+/// RTX 3070 (driver 620). See linux/README-LINUX.md.
+pub const TESTED_PROTON: &str = "GE-Proton11-13";
+
+/// Whether `name` is the [`TESTED_PROTON`] build (`GE-Proton11-13`, also with
+/// a suffix such as `-x86_64`), not `GE-Proton11-130`.
+fn is_tested_proton(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tested = TESTED_PROTON.to_ascii_lowercase();
+    lower.strip_prefix(&tested).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The preference among Proton builds for this layer, highest first: the
+/// tested GE-Proton, then other GE-Proton builds (newest first), then the
+/// rest. proton-cachyos ranks below GE: its builds can carry an older
+/// vkd3d-proton (20261015 crashed in vkCreateComputePipelines).
 fn proton_rank(name: &str, native: bool, umu: bool) -> u32 {
     let lower = name.to_ascii_lowercase();
-    let base = if lower.contains("cachyos") {
+    let base = if lower.contains("ge-proton") || lower.contains("proton-ge") {
+        if is_tested_proton(name) { 950_000 } else { 900_000 }
+    } else if lower.contains("cachyos") {
         // The SLR build wants the Steam Linux Runtime, which umu provides.
-        if native || umu { 900_000 } else { 850_000 }
-    } else if lower.contains("ge-proton") || lower.contains("proton-ge") {
-        800_000
+        if native || umu { 800_000 } else { 750_000 }
     } else if lower.contains("experimental") {
         700_000
     } else if lower.contains("hotfix") {
@@ -190,7 +207,7 @@ fn proton_rank(name: &str, native: bool, umu: bool) -> u32 {
     } else {
         600_000
     };
-    base + version_score(name).min(99_999)
+    base + version_score(name).min(49_999)
 }
 
 /// Whether a Proton build runs on the host's libraries: its tool manifest
@@ -231,9 +248,13 @@ pub fn detect_runners() -> Vec<RunnerInfo> {
             }
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let native = proton_is_native(&dir);
+            let mut label = proton_label(&dir);
+            if is_tested_proton(&name) {
+                label.push_str(" — tested");
+            }
             runners.push(RunnerInfo {
                 id: format!("proton:{}", dir.display()),
-                label: proton_label(&dir),
+                label,
                 kind: RunnerKind::Proton,
                 rank: proton_rank(&name, native, umu),
                 native,
@@ -284,8 +305,8 @@ pub fn resolve(choice: &str) -> Result<RunnerInfo> {
         return Ok(found.clone());
     }
     runners.into_iter().next().context(
-        "No Proton found. Install proton-cachyos and umu-launcher (CachyOS: sudo pacman -S proton-cachyos-slr umu-launcher), \
-         or GE-Proton through ProtonUp-Qt, then press Recheck in PC Setup.",
+        "No Proton found. Install GE-Proton11-13 (PC Setup can download it, or use ProtonUp-Qt) and umu-launcher, \
+         then press Recheck in PC Setup.",
     )
 }
 
@@ -326,6 +347,43 @@ pub struct Launch {
     pub prefix: PathBuf,
     /// No Wine prefix yet: the first start creates it (about a minute).
     pub first_run: bool,
+    /// The file `vodka.exe`'s own output goes to (see [`wrap`]).
+    pub console_log: Option<PathBuf>,
+}
+
+/// The name of the batch file that runs `vodka.exe` with its output redirected.
+const CONSOLE_BATCH: &str = "vodka-launch.cmd";
+
+/// `arg` for a `cmd.exe` batch line: a Windows path where it was a Unix one,
+/// in double quotes, `%` doubled so `cmd` does not expand it.
+fn batch_quote(arg: &OsStr) -> String {
+    let text = to_windows(arg).to_string_lossy().replace('"', "").replace('%', "%%");
+    format!("\"{text}\"")
+}
+
+/// A batch file that runs `exe` with `args` and sends both of its streams to
+/// `log`: under Proton, a Windows program's stdout and stderr do not reach the
+/// process that started Proton, so the launcher reads them from `log`.
+fn console_batch<'a>(exe: &Path, args: impl Iterator<Item = &'a OsStr>, log: &Path) -> String {
+    let mut text = String::from("@echo off\r\nchcp 65001 >nul\r\n");
+    if let Some(dir) = exe.parent() {
+        text.push_str(&format!("cd /d {}\r\n", batch_quote(dir.as_os_str())));
+    }
+    let mut line = batch_quote(exe.as_os_str());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&batch_quote(arg));
+    }
+    text.push_str(&format!("{line} > {} 2>&1\r\n", batch_quote(log.as_os_str())));
+    text.push_str("exit /b %ERRORLEVEL%\r\n");
+    text
+}
+
+/// Whether the user turned the output redirection off (`VODKA_DIRECT_OUTPUT=1`
+/// in the extra environment).
+fn direct_output(options: &LinuxOptions) -> bool {
+    parse_extra_env(&options.extra_env)
+        .is_ok_and(|vars| vars.iter().any(|(k, v)| k == "VODKA_DIRECT_OUTPUT" && v != "0"))
 }
 
 fn prefix_dir(options: &LinuxOptions) -> PathBuf {
@@ -378,7 +436,9 @@ fn is_nvidia() -> bool {
 
 /// Wraps `inner` (`vodka.exe` with its arguments and `LARP_*` variables, as
 /// [`crate::process`] built it for Windows) into the Proton command.
-pub fn wrap(inner: &Command, config: &Config) -> Result<Launch> {
+/// With `console_log`, `vodka.exe` runs through `cmd /c` with its output
+/// redirected to that file (see [`console_batch`]).
+pub fn wrap(inner: &Command, config: &Config, console_log: Option<&Path>) -> Result<Launch> {
     let options = &config.linux;
     let runner = resolve(&options.runner)?;
     let prefix = prefix_dir(options);
@@ -401,9 +461,22 @@ pub fn wrap(inner: &Command, config: &Config) -> Result<Launch> {
         RunnerKind::Wine => runner.path.clone(),
     };
     let via_umu = program.file_name().is_some_and(|n| n == "umu-run");
-    argv.push(exe.clone().into_os_string());
-    // Unix paths among the arguments become Windows paths for vodka.exe.
-    argv.extend(inner.get_args().map(to_windows));
+    let console_log = console_log.filter(|_| !direct_output(options)).map(Path::to_owned);
+    if let Some(log) = &console_log {
+        let batch = log.with_file_name(CONSOLE_BATCH);
+        if let Some(dir) = log.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
+        }
+        fs::write(&batch, console_batch(&exe, inner.get_args(), log))
+            .with_context(|| format!("Writing {}", batch.display()))?;
+        // Empty now, so the launcher never reads the last run's output.
+        fs::write(log, b"").with_context(|| format!("Writing {}", log.display()))?;
+        argv.extend(["cmd".into(), "/c".into(), to_windows(batch.as_os_str())]);
+    } else {
+        argv.push(exe.clone().into_os_string());
+        // Unix paths among the arguments become Windows paths for vodka.exe.
+        argv.extend(inner.get_args().map(to_windows));
+    }
 
     // Performance wrapper (CPU governor, scheduler). gamemoderun works by
     // LD_PRELOAD, and inside the Steam Linux Runtime container its library is
@@ -533,6 +606,21 @@ pub fn wrap(inner: &Command, config: &Config) -> Result<Launch> {
     let mut put = |k: &str, v: &str| {
         env.entry(k.into()).or_insert_with(|| v.into());
     };
+    // What VODKA needed under Proton in testing (linux/README-LINUX.md). The
+    // extra environment overrides each of them.
+    // vkd3d-proton's DXIL compiler recurses past the 2 MiB default stack on
+    // VODKA's pipeline workers: Rust's threads take 64 MiB from this.
+    put("RUST_MIN_STACK", "67108864");
+    put("LARP_BCPACK_OLD_BC7", "1");
+    if is_nvidia() {
+        // Compaction frees texture heaps the GPU still reads under
+        // vkd3d-proton: a device lost a few minutes into play.
+        put("LARP_COMPACT_TEXTURES", "0");
+        // Whole buffers for ray tracing and streamed geometry: no sparse
+        // binding, which NVIDIA's Linux driver has hung the machine on.
+        put("LARP_RT_WHOLE", "1");
+        put("VKD3D_CONFIG", "no_descriptor_heap");
+    }
     if options.ntsync && ntsync_available() {
         put("PROTON_USE_NTSYNC", "1");
     } else if !options.ntsync {
@@ -560,12 +648,211 @@ pub fn wrap(inner: &Command, config: &Config) -> Result<Launch> {
         }
     }
     command.envs(env);
-    Ok(Launch { command, runner, prefix, first_run })
+    Ok(Launch { command, runner, prefix, first_run, console_log })
 }
 
 /// `PROTON_LOG` output goes here when the log option is on.
 pub fn set_log_dir(command: &mut Command, logs: &Path) {
     command.env("PROTON_LOG_DIR", logs);
+}
+
+// ---------------------------------------------------------------------------
+// The prefix: Microsoft's HLSL compiler
+// ---------------------------------------------------------------------------
+
+/// VODKA compiles some of its own shaders (the ray-tracing passes among them)
+/// with `D3DCompile` from `d3dcompiler_47.dll`. Wine's builtin compiler
+/// refuses them (`Method 'Load4' is not defined on type
+/// 'RWByteAddressBuffer'`), VODKA then turns ray tracing off and drops every
+/// dispatch that traces rays: the sun and bounced light go missing and the
+/// world is dark. Microsoft's own DLL (winetricks d3dcompiler_47) fixes it.
+const D3DCOMPILER: &str = "d3dcompiler_47.dll";
+/// Wine's builtin stand-in is far smaller than Microsoft's DLL (~4 MB).
+const D3DCOMPILER_MIN_BYTES: u64 = 1_000_000;
+/// The 2013 build some winetricks versions installed, too old for VODKA.
+const D3DCOMPILER_OLD_SHA256: &str = "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compiler {
+    /// No Wine prefix yet.
+    NoPrefix,
+    /// Microsoft's DLL.
+    Native,
+    /// Wine's builtin compiler (or none).
+    Builtin,
+    /// Microsoft's 2013 build.
+    Old,
+}
+
+/// The `d3dcompiler_47.dll` in `prefix` (Proton's compat data folder).
+pub fn compiler_in(runner: &RunnerInfo, prefix: &Path) -> Compiler {
+    use sha2::{Digest, Sha256};
+    let pfx = wine_prefix(runner, prefix);
+    if !pfx.join("system.reg").is_file() {
+        return Compiler::NoPrefix;
+    }
+    let dll = pfx.join("drive_c/windows/system32").join(D3DCOMPILER);
+    match fs::metadata(&dll) {
+        Ok(meta) if meta.len() >= D3DCOMPILER_MIN_BYTES => {
+            let old = fs::read(&dll).is_ok_and(|bytes| {
+                let hash = Sha256::digest(&bytes);
+                hash.iter().map(|b| format!("{b:02x}")).collect::<String>() == D3DCOMPILER_OLD_SHA256
+            });
+            if old { Compiler::Old } else { Compiler::Native }
+        }
+        _ => Compiler::Builtin,
+    }
+}
+
+/// [`compiler_in`] for the configured runner and prefix.
+pub fn compiler(config: &Config) -> Result<Compiler> {
+    let runner = resolve(&config.linux.runner)?;
+    Ok(compiler_in(&runner, &prefix_dir(&config.linux)))
+}
+
+/// The `wine` binary of a runner, for tools that drive the prefix from
+/// outside Proton (winetricks, taskkill).
+fn wine_binary(runner: &RunnerInfo) -> Option<PathBuf> {
+    match runner.kind {
+        RunnerKind::Proton => ["files/bin/wine", "dist/bin/wine"]
+            .into_iter()
+            .map(|p| runner.path.join(p))
+            .find(|p| is_executable(p)),
+        RunnerKind::Wine => Some(runner.path.clone()),
+        RunnerKind::UmuGe => wineserver(runner)
+            .and_then(|server| server.parent().map(|bin| bin.join("wine")))
+            .filter(|p| is_executable(p)),
+    }
+}
+
+/// Creates the prefix by starting Proton once with `cmd /c exit 0`, as the
+/// first launch would.
+pub fn create_prefix(config: &Config) -> Result<()> {
+    let mut inner = Command::new("cmd");
+    inner.args(["/c", "exit", "0"]);
+    let mut launch = wrap(&inner, config, None)?;
+    let status = launch
+        .command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Starting Proton to create the prefix")?;
+    let pfx = wine_prefix(&launch.runner, &launch.prefix);
+    if !pfx.join("system.reg").is_file() {
+        bail!("Proton did not create the prefix in {} ({status}).", pfx.display());
+    }
+    Ok(())
+}
+
+/// Installs Microsoft's `d3dcompiler_47.dll` into the prefix with winetricks,
+/// using the runner's own Wine, creating the prefix first if needed.
+pub fn install_d3dcompiler(config: &Config) -> Result<()> {
+    let winetricks = which("winetricks").context(
+        "winetricks is not installed. Install it (CachyOS/Arch: sudo pacman -S winetricks), then press Fix again.",
+    )?;
+    let runner = resolve(&config.linux.runner)?;
+    let prefix = prefix_dir(&config.linux);
+    if compiler_in(&runner, &prefix) == Compiler::NoPrefix {
+        create_prefix(config)?;
+    }
+    let wine = wine_binary(&runner).context("This Proton build has no wine binary for winetricks to use")?;
+    let mut command = Command::new(winetricks);
+    command
+        .args(["-q", "--force", "d3dcompiler_47"])
+        .env("WINEPREFIX", wine_prefix(&runner, &prefix))
+        .env("WINE", &wine)
+        .env("WINEDEBUG", "-all")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(server) = wineserver(&runner) {
+        command.env("WINESERVER", server);
+    }
+    let status = command.status().context("Starting winetricks")?;
+    match compiler_in(&runner, &prefix) {
+        Compiler::Native => Ok(()),
+        _ => bail!("winetricks d3dcompiler_47 did not install Microsoft's DLL ({status}). Run it in a terminal to see why."),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Downloading the tested Proton build
+// ---------------------------------------------------------------------------
+
+/// Where Steam (and this launcher) look for user Proton builds.
+pub fn compat_tools_dir() -> PathBuf {
+    home().join(".local/share/Steam/compatibilitytools.d")
+}
+
+/// Downloads [`TESTED_PROTON`] from GloriousEggroll's GitHub release, checks
+/// its SHA-512 and unpacks it into [`compat_tools_dir`].
+pub fn install_tested_proton() -> Result<String> {
+    use sha2::{Digest, Sha512};
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    struct Asset {
+        name: String,
+        browser_download_url: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Release {
+        assets: Vec<Asset>,
+    }
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("vodka-launcher-linux")
+        .timeout(Duration::from_secs(1800))
+        .build()?;
+    let url = format!("https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/tags/{TESTED_PROTON}");
+    let release: Release = serde_json::from_str(&client.get(&url).send()?.error_for_status()?.text()?)
+        .context("Reading the GE-Proton release")?;
+    let tarball = release
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(".tar.gz"))
+        .context("The GE-Proton release has no .tar.gz")?;
+    let checksum = release
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(".sha512sum"))
+        .context("The GE-Proton release has no .sha512sum")?;
+    let expected = client
+        .get(&checksum.browser_download_url)
+        .send()?
+        .error_for_status()?
+        .text()?
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_lowercase)
+        .context("Empty .sha512sum")?;
+    let dir = compat_tools_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("Creating {}", dir.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut response = client.get(&tarball.browser_download_url).send()?.error_for_status()?;
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = response.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        std::io::Write::write_all(&mut file, &buf[..n])?;
+    }
+    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        bail!("{} failed its SHA-512 check", tarball.name);
+    }
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(file.path())
+        .arg("-C")
+        .arg(&dir)
+        .status()
+        .context("Starting tar")?;
+    if !status.success() {
+        bail!("Unpacking {} failed ({status})", tarball.name);
+    }
+    Ok(format!("{TESTED_PROTON} installed in {}. Auto now picks it.", dir.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -636,11 +923,36 @@ fn processes_in_prefix(prefix: &Path) -> Vec<i32> {
         .collect()
 }
 
-/// Stops the game: SIGTERM to the group and wineserver -k now; SIGKILL to
-/// whatever is left (the group and the prefix's processes) after a grace.
+/// Whether a `vodka.exe` still runs in `prefix`.
+fn vodka_running(prefix: &Path) -> bool {
+    processes_in_prefix(prefix).iter().any(|pid| {
+        fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|cmd| cmd.windows(9).any(|w| w.eq_ignore_ascii_case(b"vodka.exe")))
+    })
+}
+
+/// Stops the game. First as closing its window would (Wine's `taskkill`
+/// without `/F` asks it to close) for up to 15 s; then SIGTERM to the group
+/// and wineserver -k; SIGKILL to whatever is left after a grace.
 pub fn stop(pid: u32, runner: RunnerInfo, prefix: PathBuf) {
-    signal_group(pid, libc::SIGTERM);
     thread::spawn(move || {
+        if let Some(wine) = wine_binary(&runner) {
+            let _ = Command::new(wine)
+                .args(["taskkill", "/IM", "vodka.exe"])
+                .env("WINEPREFIX", wine_prefix(&runner, &prefix))
+                .env("WINEDEBUG", "-all")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            for _ in 0..30 {
+                if !vodka_running(&prefix) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        signal_group(pid, libc::SIGTERM);
         wineserver_kill(&runner, &prefix);
         thread::sleep(Duration::from_secs(4));
         signal_group(pid, libc::SIGKILL);
@@ -706,13 +1018,31 @@ mod tests {
     }
 
     #[test]
-    fn proton_builds_rank_cachyos_then_ge_then_valve() {
-        let cachy = proton_rank("proton-cachyos-slr", false, true);
+    fn proton_builds_rank_tested_ge_then_ge_then_cachyos_then_valve() {
+        let tested = proton_rank("GE-Proton11-13-x86_64", false, true);
+        let ge_new = proton_rank("GE-Proton11-17-x86_64", false, true);
         let ge_old = proton_rank("GE-Proton9-27", false, true);
-        let ge_new = proton_rank("GE-Proton10-25", false, true);
+        let cachy = proton_rank("proton-cachyos-slr", false, true);
         let exp = proton_rank("Proton - Experimental", false, true);
         let valve = proton_rank("Proton 10.0", false, true);
-        assert!(cachy > ge_new && ge_new > ge_old && ge_old > exp && exp > valve);
+        assert!(tested > ge_new && ge_new > ge_old && ge_old > cachy && cachy > exp && exp > valve);
+        assert!(is_tested_proton("GE-Proton11-13") && is_tested_proton("GE-Proton11-13-x86_64"));
+        assert!(!is_tested_proton("GE-Proton11-130") && !is_tested_proton("GE-Proton11-1"));
+    }
+
+    #[test]
+    fn console_batch_redirects_vodka_output() {
+        let text = console_batch(
+            Path::new("/opt/vodka/vodka.exe"),
+            ["run", "/games/GTA VI/game.exe", "50%"].iter().map(OsStr::new),
+            Path::new("/home/u/logs/vodka-console.log"),
+        );
+        assert!(text.contains("cd /d \"Z:\\opt\\vodka\"\r\n"), "{text}");
+        assert!(
+            text.contains(r#""Z:\opt\vodka\vodka.exe" "run" "Z:\games\GTA VI\game.exe" "50%%" > "Z:\home\u\logs\vodka-console.log" 2>&1"#),
+            "{text}"
+        );
+        assert!(text.ends_with("exit /b %ERRORLEVEL%\r\n"));
     }
 
     #[test]
@@ -748,7 +1078,7 @@ mod tests {
             .env("LARP_RT", "hardware")
             .env_remove("LARP_ULTRAWIDE")
             .args(["run", "/games/gta/game_scarlett_master.exe", "--execute"]);
-        let launch = wrap(&inner, &config).unwrap();
+        let launch = wrap(&inner, &config, None).unwrap();
         let cmd = &launch.command;
         assert_eq!(cmd.get_program(), proton.join("proton").as_os_str());
         let args: Vec<_> = cmd.get_args().collect();
@@ -799,7 +1129,7 @@ mod tests {
         };
 
         // 1. A normal run: paths arrive as Z:\ paths and resolve inside Wine.
-        let mut launch = wrap(&inner(&[]), &config).unwrap();
+        let mut launch = wrap(&inner(&[]), &config, None).unwrap();
         let out = launch.command.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         eprintln!("{text}\n{}", String::from_utf8_lossy(&out.stderr).lines().take(5).collect::<Vec<_>>().join("\n"));
@@ -812,7 +1142,7 @@ mod tests {
         assert!(text.contains("PROGRESS 1/2"), "{text}");
 
         // 2. A crash: Unix sees only the low byte; the crash line has the rest.
-        let mut launch = wrap(&inner(&[("FAKE_CRASH", "1")]), &config).unwrap();
+        let mut launch = wrap(&inner(&[("FAKE_CRASH", "1")]), &config, None).unwrap();
         let out = launch.command.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         eprintln!("crash exit: {:?}", out.status.code());
@@ -820,7 +1150,7 @@ mod tests {
         assert_eq!(crate::process::exception_code_for_tests(&text), Some(0xC000_0409));
 
         // 3. Stop: a hung game ends with its whole tree.
-        let mut launch = wrap(&inner(&[("FAKE_HANG", "1")]), &config).unwrap();
+        let mut launch = wrap(&inner(&[("FAKE_HANG", "1")]), &config, None).unwrap();
         let mut child = launch.command.spawn().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut seen = Vec::new();

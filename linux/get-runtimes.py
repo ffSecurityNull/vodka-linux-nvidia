@@ -25,7 +25,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-DEFAULT = ["DLSS", "Streamline", "MFG", "FSR", "XeSS", "SDL3"]
+# MFG (MFG-Unlocker) is left out: under Proton it fails and crashes the NVIDIA
+# driver, and the Linux launcher never loads it. It can still be asked for by name.
+DEFAULT = ["DLSS", "Streamline", "FSR", "XeSS", "SDL3"]
 # D3D12 (the Agility SDK) is only read by Windows' D3D12 loader; vkd3d-proton
 # ignores it. It can still be asked for by name.
 USER_AGENT = "VODKA-Linux-get-runtimes/1.0"

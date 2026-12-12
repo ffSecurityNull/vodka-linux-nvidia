@@ -1,5 +1,7 @@
 # VODKA
 
+> **🐧 Linux port (unofficial).** This fork adds a native Linux build of the VODKA launcher that runs `vodka.exe` through Proton (tested: CachyOS, RTX 3070, GE-Proton11-13). See **[linux/README-LINUX.md](linux/README-LINUX.md)** (español / English). Report Linux issues here, not upstream.
+
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.

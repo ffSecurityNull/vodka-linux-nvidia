@@ -356,6 +356,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
   }
   if (key === 'useMfgUnlocker') {
+    if (isLinux()) return { disabled: true, offHint: lt('Not available on Linux: under Proton the unlocker fails and crashes the NVIDIA driver. Use FSR or XeSS frame generation.') }
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
   }
@@ -1112,7 +1113,9 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  // DLSS Frame Generation needs the unlocker on RTX 20/30/40, and the unlocker
+  // does not work under Proton: FSR and XeSS frame generation do.
+  if (!isNvidiaGpu() || isLinux()) return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -2430,10 +2433,10 @@ function renderLinuxTab(): string {
   ]
   const missingSaved = config.linux.runner !== 'auto' && !env.runners.some(r => r.id === config.linux.runner)
   const runnerDesc = !env.runners.length
-    ? 'No Proton found. Install proton-cachyos and umu-launcher (PC Setup can do it), or GE-Proton with ProtonUp-Qt.'
+    ? 'No Proton found. Install GE-Proton11-13 (PC Setup can download it, or use ProtonUp-Qt) and umu-launcher.'
     : missingSaved
       ? 'The saved Proton build is gone; Auto is used.'
-      : 'Runs vodka.exe: Wine for the Windows parts, vkd3d-proton for Direct3D 12, dxvk-nvapi for DLSS and Reflex. Auto prefers proton-cachyos, then the newest GE-Proton.'
+      : 'Runs vodka.exe: Wine for the Windows parts, vkd3d-proton for Direct3D 12, dxvk-nvapi for DLSS and Reflex. Auto prefers GE-Proton11-13 (the tested build), then the newest GE-Proton.'
   const runnerSelect = `
     <div class="select-wrap">
       <select id="linux-runner" class="select-native" data-linux="runner">${options.join('')}</select>
@@ -3424,7 +3427,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
-  if (nvidia) {
+  if (nvidia && !isLinux()) {
     config.launch.useMfgUnlocker = true
     void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'

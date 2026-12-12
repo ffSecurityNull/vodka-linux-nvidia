@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # vodka-linux.sh — run VODKA (vodka.exe) on Linux through Proton, without the GUI.
 #
-# The same launch the native launcher does: the best Proton found (proton-cachyos,
-# then GE-Proton, then Valve's), umu-launcher when installed, one prefix for VODKA,
+# The same launch the native launcher does: the best Proton found (GE-Proton11-13,
+# the tested build, then other GE-Proton, proton-cachyos, Valve's), umu-launcher when
+# installed, one prefix for VODKA with Microsoft's d3dcompiler_47 (winetricks),
 # LARP_* paths as Z:\ paths, NVAPI for DLSS/Reflex, a large NVIDIA shader cache,
-# NTSYNC and GameMode when available.
+# the NVIDIA settings that keep VODKA stable under vkd3d-proton, NTSYNC and GameMode.
 #
 #   vodka-linux.sh [options] GAME_DIR
 #     --vodka DIR       folder with vodka.exe   (default: ~/.local/share/vodka/vodka)
@@ -53,8 +54,9 @@ done
 rank() {
   local name="${1,,}" base=600000
   case "$name" in
-    *cachyos*) base=900000 ;;
-    *ge-proton*|*proton-ge*) base=800000 ;;
+    ge-proton11-13|ge-proton11-13-*) echo 999999; return ;;
+    *ge-proton*|*proton-ge*) base=900000 ;;
+    *cachyos*) base=800000 ;;
     *experimental*) base=700000 ;;
     *hotfix*) base=500000 ;;
   esac
@@ -102,7 +104,7 @@ exe="$vodka_dir/vodka.exe"
 
 if [[ -z $proton ]]; then
   proton=$(find_protons | head -1)
-  [[ -n $proton ]] || die "no Proton found. CachyOS: sudo pacman -S proton-cachyos-slr umu-launcher (or GE-Proton via ProtonUp-Qt)"
+  [[ -n $proton ]] || die "no Proton found. Install GE-Proton11-13 (ProtonUp-Qt, or see linux/README-LINUX.md) and umu-launcher"
 fi
 [[ -f $proton/proton ]] || die "$proton is not a Proton build (no 'proton' script)"
 
@@ -121,10 +123,18 @@ for pair in dlss:nvngx_dlss.dll:LARP_DLSS_PATH fsr:amd_fidelityfx_loader_dx12.dl
   IFS=: read -r sub marker var <<<"$pair"
   [[ -f $vodka_dir/$sub/$marker ]] && export "$var=$(winpath "$vodka_dir/$sub")"
 done
-if [[ -f $vodka_dir/mfg/MFGUnlocker.dll && -n ${LARP_STREAMLINE_DIR:-} ]]; then
-  export LARP_MFG_UNLOCKER="$(winpath "$vodka_dir/mfg/MFGUnlocker.dll")"
-fi
+# No MFG unlocker: under Proton it fails and leaks VRAM until the NVIDIA driver resets.
 [[ -f $game_dir/bindings.ini ]] && export LARP_MNK_BINDINGS="$(winpath "$game_dir/bindings.ini")"
+
+# --- Linux defaults (any of them can be overridden from the environment) -----
+# 64 MB worker stacks (Wine's default threads are too small for VODKA's workers),
+# and the BC7 packer that vkd3d-proton handles.
+export RUST_MIN_STACK="${RUST_MIN_STACK:-67108864}" LARP_BCPACK_OLD_BC7="${LARP_BCPACK_OLD_BC7:-1}"
+if [[ -e /proc/driver/nvidia/version ]]; then
+  # Texture compaction frees heaps the GPU still reads under vkd3d-proton (DEVICE_LOST).
+  export LARP_COMPACT_TEXTURES="${LARP_COMPACT_TEXTURES:-0}" LARP_RT_WHOLE="${LARP_RT_WHOLE:-1}"
+  export VKD3D_CONFIG="${VKD3D_CONFIG:-no_descriptor_heap}"
+fi
 
 # --- Proton, vkd3d-proton, NVIDIA --------------------------------------------
 export PROTON_ENABLE_NVAPI=1 DXVK_ENABLE_NVAPI=1 PROTON_HIDE_NVIDIA_GPU=0 PROTON_ENABLE_NGX_UPDATER=0
@@ -156,19 +166,55 @@ cd "$vodka_dir"
 native=1
 grep -q require_tool_appid "$proton/toolmanifest.vdf" 2>/dev/null && native=0
 echo "vodka-linux: $(basename "$proton") · prefix $prefix"
-[[ -f $prefix/pfx/system.reg ]] || echo "vodka-linux: first start, Proton is creating the prefix (about a minute)"
 
-if ((use_umu)) && command -v umu-run >/dev/null; then
-  export WINEPREFIX="$prefix" GAMEID=umu-default STORE=none PROTONPATH="$proton" \
-         PROTON_VERB=waitforexitandrun PROTONFIXES_DISABLE=1
-  ((native)) && export UMU_NO_RUNTIME=1
-  # Folders outside $HOME must be shared into the Steam Linux Runtime container.
-  rw=()
-  for d in "$game_dir" "$vodka_dir" "$data"; do [[ $d == "$HOME"/* ]] || rw+=("$d"); done
-  ((${#rw[@]})) && export PRESSURE_VESSEL_FILESYSTEMS_RW="$(IFS=:; echo "${rw[*]}")"
-  exec "${wrapper[@]}" umu-run "$exe" "${args[@]}"
-else
-  steam="$HOME/.local/share/Steam"; [[ -d $steam ]] || steam="$data/steam"; mkdir -p "$steam"
-  export STEAM_COMPAT_DATA_PATH="$prefix" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam" STEAM_COMPAT_INSTALL_PATH="$vodka_dir"
-  exec "${wrapper[@]}" "$proton/proton" waitforexitandrun "$exe" "${args[@]}"
+# Runs a Windows program through Proton (umu-launcher when installed).
+run_proton() {
+  if ((use_umu)) && command -v umu-run >/dev/null; then
+    WINEPREFIX="$prefix" GAMEID=umu-default STORE=none PROTONPATH="$proton" \
+      PROTON_VERB=waitforexitandrun PROTONFIXES_DISABLE=1 "$@"
+  else
+    STEAM_COMPAT_DATA_PATH="$prefix" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam" \
+      STEAM_COMPAT_INSTALL_PATH="$vodka_dir" "$@"
+  fi
+}
+proton_cmd() {
+  if ((use_umu)) && command -v umu-run >/dev/null; then echo umu-run; else echo "$proton/proton waitforexitandrun"; fi
+}
+# Folders outside $HOME must be shared into the Steam Linux Runtime container.
+rw_list=()
+for d in "$game_dir" "$vodka_dir" "$data"; do [[ $d == "$HOME"/* ]] || rw_list+=("$d"); done
+((${#rw_list[@]})) && export PRESSURE_VESSEL_FILESYSTEMS_RW="$(IFS=:; echo "${rw_list[*]}")"
+((native)) && export UMU_NO_RUNTIME=1
+steam="$HOME/.local/share/Steam"; [[ -d $steam ]] || { steam="$data/steam"; mkdir -p "$steam"; }
+
+# --- Microsoft's d3dcompiler_47 in the prefix ---------------------------------
+# VODKA compiles its ray-tracing passes with D3DCompile. Wine's builtin compiler
+# refuses them, VODKA turns ray tracing off and the world draws dark.
+pfx="$prefix/pfx"
+dll="$pfx/drive_c/windows/system32/d3dcompiler_47.dll"
+old_sha=e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4
+compiler_ok() {
+  [[ -f $dll ]] && (( $(stat -c %s "$dll") >= 1000000 )) && [[ $(sha256sum "$dll" | cut -d' ' -f1) != "$old_sha" ]]
+}
+if ! compiler_ok; then
+  if ! command -v winetricks >/dev/null; then
+    echo "vodka-linux: WARNING: no Microsoft d3dcompiler_47 in the prefix and winetricks is not installed." >&2
+    echo "vodka-linux:          the world will draw dark. Install winetricks (sudo pacman -S winetricks) and run again." >&2
+  else
+    if [[ ! -f $pfx/system.reg ]]; then
+      echo "vodka-linux: first start, Proton is creating the prefix (about a minute)"
+      # shellcheck disable=SC2046
+      run_proton $(proton_cmd) cmd /c exit 0 >/dev/null 2>&1 || true
+    fi
+    wine=""
+    for w in "$proton/files/bin/wine" "$proton/dist/bin/wine"; do [[ -x $w ]] && { wine="$w"; break; }; done
+    [[ -n $wine ]] || die "no wine binary in $proton for winetricks"
+    echo "vodka-linux: installing Microsoft's d3dcompiler_47 into the prefix (once)"
+    WINEPREFIX="$pfx" WINE="$wine" WINESERVER="$(dirname "$wine")/wineserver" WINEDEBUG=-all \
+      winetricks -q --force d3dcompiler_47 >/dev/null 2>&1 || true
+    compiler_ok || echo "vodka-linux: WARNING: winetricks d3dcompiler_47 failed; run it by hand (see linux/README-LINUX.md)" >&2
+  fi
 fi
+
+# shellcheck disable=SC2046
+run_proton exec "${wrapper[@]}" $(proton_cmd) "$exe" "${args[@]}"

@@ -239,8 +239,12 @@ fn nvidia_version(umd: u64) -> (u32, u32) {
     (joined / 100, joined % 100)
 }
 
-/// The oldest NVIDIA driver the Setup tab is happy with.
+/// The oldest NVIDIA driver the Setup tab is happy with. On Linux the
+/// numbering is the driver's own, and vkd3d-proton 3.x wants 595 or newer.
+#[cfg(not(target_os = "linux"))]
 const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+#[cfg(target_os = "linux")]
+const MIN_NVIDIA_DRIVER: (u32, u32) = (595, 0);
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -418,7 +422,11 @@ fn check_driver(facts: &Facts) -> Option<Check> {
             "driver",
             title,
             Status::Warn,
-            format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+            if cfg!(target_os = "linux") {
+                format!("{detail} Older than {}: vkd3d-proton 3.x needs a newer driver (CachyOS/Arch: nvidia-open-dkms).", MIN_NVIDIA_DRIVER.0)
+            } else {
+                format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1)
+            },
         )
         .fix("Get the latest driver", false, false)
     })
@@ -691,6 +699,18 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
         && parts.next().is_none()
 }
 
+/// The list of shader files the updater last installed, beside `shader-replace/`.
+/// The launcher's own build-time list ([`SHIPPED_SHADERS`]) is the release it
+/// was built with; after VODKA updates itself the shipped files can differ.
+pub(crate) const INSTALLED_SHADERS: &str = ".vodka-shaders";
+
+fn installed_shaders(dir: &Path) -> std::collections::HashSet<String> {
+    dir.parent()
+        .and_then(|install| fs::read_to_string(install.join(INSTALLED_SHADERS)).ok())
+        .map(|text| text.lines().map(|l| l.trim().to_ascii_lowercase()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
 /// mixed into VODKA's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
@@ -709,12 +729,13 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         audit.vodka_files = files.len();
         return audit;
     }
+    let installed = installed_shaders(dir);
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
+        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() || installed.contains(&lower) {
             audit.vodka_files += 1;
         } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
@@ -914,7 +935,7 @@ fn run_windows_checks(config: &Config, root: &Path, console: &str, texture: &str
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     #[cfg(target_os = "linux")]
-    if let Some(result) = linux_checks::apply(id) {
+    if let Some(result) = linux_checks::apply(id, config) {
         return result;
     }
     let exe = &config.paths.larp_exe;
@@ -981,6 +1002,7 @@ mod linux_checks {
     fn check_runner(config: &Config) -> Check {
         let title = "Proton (runs vodka.exe)";
         let env = lx::environment();
+        let tested_installed = env.runners.iter().any(|r| r.label.contains(lx::TESTED_PROTON));
         match lx::resolve(&config.linux.runner) {
             Ok(runner) => {
                 let how = if runner.kind == lx::RunnerKind::Wine {
@@ -990,24 +1012,89 @@ mod linux_checks {
                 } else {
                     "Started directly (umu-launcher not used)."
                 };
-                let status = if runner.kind == lx::RunnerKind::Wine { Status::Warn } else { Status::Ok };
+                let tested = runner.label.contains(lx::TESTED_PROTON);
+                let status = if runner.kind == lx::RunnerKind::Wine || !tested { Status::Warn } else { Status::Ok };
                 let mut check = Check::new("runner", title, status, format!("{} · {how}", runner.label));
-                if env.pacman && !env.runners.iter().any(|r| r.label.to_ascii_lowercase().contains("cachyos")) {
-                    check.detail.push_str(" proton-cachyos (with the latest vkd3d-proton and NTSYNC) is recommended.");
-                    check.status = Status::Warn;
-                    check = check.fix("Install proton-cachyos", true, false);
+                if !tested {
+                    if tested_installed {
+                        check.detail.push_str(&format!(
+                            " {} is installed and is the tested build: pick it (or Auto) in Settings -> Linux.",
+                            lx::TESTED_PROTON
+                        ));
+                    } else {
+                        check.detail.push_str(&format!(
+                            " {} is the build VODKA was tested with on Linux (proton-cachyos 20261015 crashed compiling pipelines).",
+                            lx::TESTED_PROTON
+                        ));
+                        check = check.fix("Download GE-Proton11-13", false, false);
+                    }
                 }
                 check
             }
-            Err(_) if env.pacman => Check::new(
+            Err(_) => Check::new(
                 "runner",
                 title,
                 Status::Bad,
                 "No Proton found. VODKA is a Windows program and needs Proton (Wine + vkd3d-proton) to run.",
             )
-            .fix("Install proton-cachyos", true, false),
-            Err(error) => Check::new("runner", title, Status::Bad, format!("{error:#}")),
+            .fix("Download GE-Proton11-13", false, false),
         }
+    }
+
+    fn check_compiler(config: &Config) -> Check {
+        let title = "Microsoft HLSL compiler (d3dcompiler_47)";
+        let fix = |check: Check| check.fix("Install d3dcompiler_47", which("winetricks").is_none() && which("pacman").is_some(), false);
+        match lx::compiler(config) {
+            Ok(lx::Compiler::Native) => Check::new("compiler", title, Status::Ok, "Microsoft's d3dcompiler_47.dll is in the Proton prefix."),
+            Ok(lx::Compiler::NoPrefix) => fix(Check::new(
+                "compiler",
+                title,
+                Status::Info,
+                "No Proton prefix yet. The first Play or Prepare Shaders creates it and installs Microsoft's d3dcompiler_47 (needs winetricks).",
+            )),
+            Ok(state) => fix(Check::new(
+                "compiler",
+                title,
+                Status::Bad,
+                format!(
+                    "{} VODKA compiles its ray-tracing passes with it: Wine's own compiler refuses them, ray tracing turns off and the world draws dark.",
+                    if state == lx::Compiler::Old {
+                        "The prefix has Microsoft's 2013 build."
+                    } else {
+                        "The prefix has Wine's builtin compiler."
+                    }
+                ),
+            )),
+            Err(error) => Check::new("compiler", title, Status::Info, format!("{error:#}")),
+        }
+    }
+
+    /// Video memory the desktop already holds (nvidia-smi), on cards of 8 GB
+    /// and less where every gigabyte the game cannot use goes to system RAM.
+    fn check_desktop_vram(facts: &Facts) -> Option<Check> {
+        if facts.vendor != 0x10de || facts.vram_gb <= 0.0 || facts.vram_gb > 8.5 {
+            return None;
+        }
+        let used: f64 = super::run("nvidia-smi", &["--query-gpu=memory.used", "--format=csv,noheader,nounits"])?
+            .lines()
+            .next()?
+            .trim()
+            .parse()
+            .ok()?;
+        let title = "Video memory in use by the desktop";
+        let detail = format!("{used:.0} MiB used before the game starts.");
+        Some(if used >= 900.0 {
+            Check::new(
+                "desktopvram",
+                title,
+                Status::Warn,
+                format!(
+                    "{detail} On an 8 GB card VODKA then spills textures into system RAM and the frame rate drops. Close the browser and Electron apps, use a static wallpaper, or stop the shell while playing (KDE: systemctl --user stop plasma-plasmashell)."
+                ),
+            )
+        } else {
+            Check::new("desktopvram", title, Status::Ok, detail)
+        })
     }
 
     fn check_vulkan(facts: &Facts) -> Check {
@@ -1165,7 +1252,16 @@ mod linux_checks {
     fn check_gamemode(config: &Config) -> Check {
         let title = "Performance mode";
         let tool = which("gamemoderun").map(|_| "GameMode").or_else(|| which("game-performance").map(|_| "game-performance"));
+        let container = config.linux.use_umu
+            && lx::environment().umu.is_some()
+            && lx::resolve(&config.linux.runner).is_ok_and(|r| !(r.kind == lx::RunnerKind::Proton && r.native));
         match (tool, config.linux.gamemode) {
+            (Some("GameMode"), true) if container && which("game-performance").is_none() => Check::new(
+                "gamemode",
+                title,
+                Status::Info,
+                "GameMode cannot run inside the Steam Linux Runtime container umu-launcher uses (its library is missing there), so it is not used. CachyOS's game-performance works there.",
+            ),
             (Some(tool), true) => Check::new("gamemode", title, Status::Ok, format!("{tool} runs the game (performance CPU governor and scheduling).")),
             (Some(tool), false) => Check::new("gamemode", title, Status::Info, format!("{tool} is installed but turned off in Settings -> Linux.")),
             (None, _) if which("pacman").is_some() => {
@@ -1182,6 +1278,8 @@ mod linux_checks {
         checks.extend(check_driver(&facts));
         checks.push(check_vulkan(&facts));
         checks.push(check_runner(config));
+        checks.push(check_compiler(config));
+        checks.extend(check_desktop_vram(&facts));
         checks.extend(check_preset(&facts, console, texture));
         checks.extend(check_map_count());
         checks.push(check_ntsync(config));
@@ -1200,16 +1298,22 @@ mod linux_checks {
         checks
     }
 
-    pub fn apply(id: &str) -> Option<Result<String>> {
+    pub fn apply(id: &str, config: &Config) -> Option<Result<String>> {
         Some(match id {
+            "compiler" => (|| {
+                if which("winetricks").is_none() && which("pacman").is_some() {
+                    lx::run_as_root("pacman -S --needed --noconfirm winetricks")?;
+                }
+                lx::install_d3dcompiler(config)?;
+                Ok("Microsoft's d3dcompiler_47.dll installed into the Proton prefix.".into())
+            })(),
             "mapcount" => lx::run_as_root(
                 "sysctl -w vm.max_map_count=1048576 && printf 'vm.max_map_count = 1048576\\n' > /etc/sysctl.d/80-vodka-max-map-count.conf",
             )
             .map(|()| "vm.max_map_count raised to 1048576 (kept after a restart).".into()),
             "ntsync" => lx::run_as_root("modprobe ntsync && printf 'ntsync\\n' > /etc/modules-load.d/ntsync.conf && chmod 0666 /dev/ntsync")
                 .map(|()| "ntsync loaded (and loaded at every start).".into()),
-            "runner" => lx::run_as_root("pacman -S --needed --noconfirm proton-cachyos-slr umu-launcher || pacman -S --needed --noconfirm proton-cachyos umu-launcher")
-                .map(|()| "proton-cachyos and umu-launcher installed. Auto now picks proton-cachyos.".into()),
+            "runner" => lx::install_tested_proton(),
             "gamemode" => lx::run_as_root("pacman -S --needed --noconfirm gamemode")
                 .map(|()| "GameMode installed.".into()),
             _ => return None,
