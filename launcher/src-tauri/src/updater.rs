@@ -277,17 +277,40 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// The file beside `vodka.exe` that names the release installed there. The
+/// Linux launcher is not part of the release ZIP, so its own version says
+/// nothing about the `vodka.exe` it runs.
+const VERSION_MARKER: &str = ".vodka-version";
+
+/// The VODKA release installed in `install_dir`: its marker, else this
+/// launcher's version (the release it was built from).
+pub fn installed_version(install_dir: Option<&Path>) -> String {
+    if cfg!(windows) {
+        return CURRENT_VERSION.to_owned();
+    }
+    install_dir
+        .and_then(|dir| fs::read_to_string(dir.join(VERSION_MARKER)).ok())
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
+        .filter(|v| parse_semver(v).is_some())
+        .unwrap_or_else(|| CURRENT_VERSION.to_owned())
+}
+
 /// The latest release, from GitHub or, when GitHub fails, from the mirror.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
+    check_against(CURRENT_VERSION)
+}
+
+/// The latest release, compared with the installed version `current`.
+pub fn check_against(current: &str) -> Result<UpdateInfo> {
+    match check_source(Source::GitHub, current) {
         Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
+        Err(github) => check_source(Source::Mirror, current).map_err(|mirror| {
             anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
         }),
     }
 }
 
-fn check_source(source: Source) -> Result<UpdateInfo> {
+fn check_source(source: Source, current: &str) -> Result<UpdateInfo> {
     let url = source.latest_api();
     let client = http_client(Duration::from_secs(20))?;
     let mut request = client.get(&url).header("Accept", "application/json");
@@ -323,10 +346,10 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let update_available = is_newer(CURRENT_VERSION, &latest_version) && asset.is_some();
+    let update_available = is_newer(current, &latest_version) && asset.is_some();
 
     Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
+        current_version: current.to_owned(),
         latest_version,
         update_available,
         release_name: if release.name.trim().is_empty() {
@@ -666,9 +689,40 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     Ok((launcher_bytes, installed_vodka_exe))
 }
 
+/// Downloads the latest release into `dir` (a first install, on Linux, where
+/// the launcher is not shipped inside the ZIP) and returns `dir/vodka.exe`.
+pub fn install_fresh(app: &AppHandle, dir: &Path) -> Result<PathBuf> {
+    let info = check()?;
+    ensure!(info.asset_url.is_some(), "The latest release has no {ASSET_NAME}");
+    fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
+    ensure!(
+        !dir.ancestors().any(|d| d.join(".larp-root").is_file()),
+        "Choose a folder outside the VODKA source tree"
+    );
+    let client = http_client(Duration::from_secs(300))?;
+    let temp = match download_verified_zip(app, &client, &info, dir) {
+        Ok(temp) => temp,
+        Err(github) if info.source == Source::GitHub.name() => {
+            let mirror = check_source(Source::Mirror, CURRENT_VERSION)
+                .map_err(|e| anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})"))?;
+            download_verified_zip(app, &client, &mirror, dir)?
+        }
+        Err(error) => return Err(error),
+    };
+    emit_progress(app, "installing", format!("Installing VODKA v{}…", info.latest_version), 0, None);
+    let archive_file = temp.reopen().context("Reopening the downloaded archive")?;
+    let (_launcher, has_core) = apply_archive(archive_file, dir)?;
+    drop(temp);
+    ensure!(has_core, "The release archive had no vodka.exe");
+    write_atomic_file(&dir.join(VERSION_MARKER), format!("{}\n", info.latest_version).as_bytes())?;
+    emit_progress(app, "done", format!("VODKA v{} installed", info.latest_version), 0, None);
+    Ok(dir.join("vodka.exe"))
+}
+
 /// Download, SHA-256 verify, extract, self-replace, and relaunch VODKA from the latest GitHub Release.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
+    let current = installed_version(core_exe.parent().filter(|_| !core_exe.as_os_str().is_empty()));
+    let info = check_against(&current)?;
     if !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }
@@ -693,7 +747,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
         Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = check_source(Source::Mirror).map_err(|e| {
+            let mirror = check_source(Source::Mirror, &current).map_err(|e| {
                 anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
             })?;
             ensure!(
@@ -729,6 +783,15 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
         if legacy.is_file() && install_dir.join("vodka.exe").is_file() {
             let _ = fs::remove_file(&legacy);
         }
+    }
+
+    if cfg!(not(windows)) {
+        // This launcher is the native Linux build: the ZIP's vodka-launcher.exe
+        // is not for it. Remember which release vodka.exe now is, and reload.
+        drop(launcher_bytes);
+        write_atomic_file(&install_dir.join(VERSION_MARKER), format!("{}\n", info.latest_version).as_bytes())?;
+        emit_progress(app, "restarting", format!("Updated to v{} — restarting the launcher…", info.latest_version), 0, None);
+        app.restart();
     }
 
     let mut relaunch_target = current_exe.clone();
@@ -951,7 +1014,7 @@ mod tests {
     #[test]
     #[ignore]
     fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
+        let info = check_source(Source::Mirror, CURRENT_VERSION).expect("mirror answers");
         assert_eq!(info.source, "git.gtahub.st");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));

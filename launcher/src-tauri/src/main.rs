@@ -3,6 +3,8 @@
 mod bindings;
 mod config;
 mod hardware;
+#[cfg(target_os = "linux")]
+mod linux;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -46,6 +48,8 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    /// `windows` or `linux`: the frontend shows the Linux & Proton page on Linux.
+    platform: &'static str,
 }
 
 #[tauri::command]
@@ -62,6 +66,66 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        platform: std::env::consts::OS,
+    }
+}
+
+/// Proton builds, tools and defaults found on this PC (Linux).
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn linux_environment() -> Reply<linux::Environment> {
+    async_runtime::spawn_blocking(linux::environment)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn linux_environment() -> Reply<()> {
+    Err("Only on Linux".into())
+}
+
+/// Downloads the latest VODKA release into `dir` (default: ~/.local/share/vodka/vodka)
+/// and returns the path of its vodka.exe. Used by the Linux first-run setup.
+#[tauri::command]
+async fn install_vodka(app: AppHandle, state: State<'_, Launcher>, dir: Option<PathBuf>) -> Reply<PathBuf> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(!state.runner.busy(), "Stop VODKA before installing");
+            #[cfg(target_os = "linux")]
+            let dir = dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(linux::default_install_dir);
+            #[cfg(not(target_os = "linux"))]
+            let dir = dir.context("Choose a folder")?;
+            ensure!(dir.is_absolute(), "Choose an absolute folder");
+            updater::install_fresh(&app, &dir)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Opens a URL or folder with the system's handler.
+fn open_external(target: &std::ffi::OsStr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open(target)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(target)
+            .spawn()
+            .context("Opening it in Explorer")?;
+        Ok(())
     }
 }
 
@@ -212,8 +276,11 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(larp_exe: Option<PathBuf>) -> Reply<updater::UpdateInfo> {
+    async_runtime::spawn_blocking(move || {
+        let dir = larp_exe.as_deref().filter(|p| p.is_file()).and_then(Path::parent);
+        reply(updater::check_against(&updater::installed_version(dir)))
+    })
         .await
         .map_err(|error| error.to_string())?
 }
@@ -300,15 +367,29 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
-        Ok(())
+        open_external(url.as_ref()).context("Opening the link in your browser")
+    })())
+}
+
+/// Opens the Proton prefix folder (Linux) in the file manager.
+#[tauri::command]
+fn open_prefix(config: Config) -> Reply<()> {
+    reply((|| {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = if config.linux.prefix.as_os_str().is_empty() {
+                linux::default_prefix()
+            } else {
+                config.linux.prefix.clone()
+            };
+            fs::create_dir_all(&dir).context("Creating the prefix folder")?;
+            open_external(dir.as_os_str())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+            anyhow::bail!("Only on Linux")
+        }
     })())
 }
 
@@ -317,15 +398,7 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(logs)
-            .spawn()
-            .context("Opening the logs folder")?;
-        Ok(())
+        open_external(logs.as_os_str()).context("Opening the logs folder")
     })())
 }
 
@@ -336,6 +409,16 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 fn main() {
     std::hint::black_box(BUILD_ID);
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && Path::new("/proc/driver/nvidia/version").exists()
+    {
+        // WebKitGTK's DMA-BUF renderer shows a blank or flickering window on
+        // the NVIDIA driver (above all under Wayland); the launcher's page is
+        // light enough for the plain one.
+        // SAFETY: set before Tauri or any other thread starts.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -392,6 +475,9 @@ fn main() {
             open_link,
             pc_checks,
             pc_fix,
+            linux_environment,
+            install_vodka,
+            open_prefix,
             find_saves,
             import_saves,
         ])

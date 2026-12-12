@@ -109,6 +109,47 @@ impl Default for LaunchOptions {
     }
 }
 
+/// How `vodka.exe` is run on Linux (through Proton). Kept in every config so
+/// one `launcher-config.json` works on both systems; Windows ignores it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LinuxOptions {
+    /// `auto`, or a runner id from `linux::detect_runners` (`proton:<dir>`,
+    /// `umu:GE-Proton`, `wine:<path>`).
+    pub runner: String,
+    /// Run Proton through umu-launcher (the Steam Linux Runtime) when it is
+    /// installed, as Steam does.
+    pub use_umu: bool,
+    /// The compat data folder (Wine prefix in `pfx/`). Empty: the default.
+    pub prefix: PathBuf,
+    pub ntsync: bool,
+    pub gamemode: bool,
+    pub mangohud: bool,
+    pub nvapi: bool,
+    pub proton_log: bool,
+    /// NVIDIA's pipeline disk cache, in GB.
+    pub shader_cache_gb: u32,
+    /// Extra `KEY=VALUE` variables for Proton and the game.
+    pub extra_env: String,
+}
+
+impl Default for LinuxOptions {
+    fn default() -> Self {
+        Self {
+            runner: "auto".into(),
+            use_umu: true,
+            prefix: PathBuf::new(),
+            ntsync: true,
+            gamemode: true,
+            mangohud: false,
+            nvapi: true,
+            proton_log: false,
+            shader_cache_gb: 10,
+            extra_env: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Theme {
@@ -161,6 +202,7 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
+    pub linux: LinuxOptions,
 }
 
 impl Default for Config {
@@ -170,6 +212,7 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             language: default_language(),
+            linux: LinuxOptions::default(),
         }
     }
 }
@@ -359,6 +402,16 @@ impl Config {
             ),
             "Unknown theme"
         );
+        ensure!(
+            (1..=64).contains(&self.linux.shader_cache_gb),
+            "Shader cache size must be between 1 and 64 GB"
+        );
+        ensure!(
+            self.linux.prefix.as_os_str().is_empty() || self.linux.prefix.is_absolute(),
+            "Choose an absolute folder for the Wine prefix"
+        );
+        #[cfg(target_os = "linux")]
+        crate::linux::parse_extra_env(&self.linux.extra_env)?;
         for (key, value) in &self.theme.colors {
             let digits = value.strip_prefix('#').unwrap_or("");
             ensure!(

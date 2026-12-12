@@ -7,6 +7,8 @@
 //! The graphics preset by VRAM is decided here ([`recommended_preset`]) but
 //! applied by the frontend, which owns the launcher config and settings.ini.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -138,6 +140,8 @@ struct Facts {
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
+    /// Swap and zram (Linux), in GB.
+    swap_gb: f64,
 }
 
 #[cfg(windows)]
@@ -193,9 +197,37 @@ fn facts() -> Facts {
     facts
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn facts() -> Facts {
+    use crate::hardware::linux as hw;
+    let mut facts = Facts::default();
+    let cards = hw::gpus();
+    facts.adapters = cards.len();
+    if let Some(gpu) = hw::primary_gpu() {
+        facts.gpu = gpu.name.clone();
+        facts.vendor = gpu.vendor;
+        facts.vram_gb = gpu.vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
+        if gpu.vendor == 0x10de {
+            facts.nvidia_driver = gpu.driver.as_deref().and_then(parse_linux_nvidia_version);
+        }
+    }
+    let (ram, swap) = hw::memory();
+    facts.ram_gb = ram as f64 / (1u64 << 30) as f64;
+    facts.swap_gb = swap as f64 / (1u64 << 30) as f64;
+    facts
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn facts() -> Facts {
     Facts::default()
+}
+
+/// `580.95.05` → (580, 95).
+fn parse_linux_nvidia_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    Some((major, minor))
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
@@ -607,7 +639,13 @@ fn check_game_files(game_dir: &Path) -> Check {
             format!("Could not read a valid header from {GAME_EXE}. Check the game folder and verify the executable."),
         );
     }
-    let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
+    // The paths are written with `\`: split them so that Linux, where `\` is
+    // a plain character of a file name, finds the files too.
+    let missing: Vec<&str> = GAME_FILES
+        .iter()
+        .filter(|(p, _)| !p.split('\\').fold(game_dir.to_path_buf(), |dir, part| dir.join(part)).is_file())
+        .map(|(_, l)| *l)
+        .collect();
     if missing.is_empty() {
         Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there.")
     } else {
@@ -798,7 +836,21 @@ fn free_gb(path: &Path) -> Option<f64> {
     text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn free_gb(path: &Path) -> Option<f64> {
+    use std::os::unix::ffi::OsStrExt;
+    // The nearest existing folder (the cache folder may not exist yet).
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let c_path = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs fills the zeroed structure for a valid C string.
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c_path.as_ptr(), &mut stat) == 0)
+            .then(|| stat.f_bavail as f64 * stat.f_frsize as f64 / (1u64 << 30) as f64)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn free_gb(_path: &Path) -> Option<f64> {
     None
 }
@@ -828,6 +880,14 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+    #[cfg(target_os = "linux")]
+    return linux_checks::run(config, root, console, texture);
+    #[cfg(not(target_os = "linux"))]
+    run_windows_checks(config, root, console, texture)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_windows_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     let exe = &config.paths.larp_exe;
@@ -848,6 +908,10 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux_checks::apply(id) {
+        return result;
+    }
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
@@ -893,6 +957,258 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             }
         }
         other => bail!("Nothing to apply for {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux (Proton) checks
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod linux_checks {
+    use super::*;
+    use crate::linux::{self as lx, read_trimmed, which};
+
+    /// What Proton-heavy titles want for `vm.max_map_count` (SteamOS, Fedora
+    /// and Arch ship it; lower values crash large games mid-session).
+    const MAP_COUNT: u64 = 1_048_576;
+
+    fn check_runner(config: &Config) -> Check {
+        let title = "Proton (runs vodka.exe)";
+        let env = lx::environment();
+        match lx::resolve(&config.linux.runner) {
+            Ok(runner) => {
+                let how = if runner.kind == lx::RunnerKind::Wine {
+                    "Plain Wine: install vkd3d-proton into the prefix yourself, or prefer a Proton build."
+                } else if config.linux.use_umu && env.umu.is_some() {
+                    "Started through umu-launcher."
+                } else {
+                    "Started directly (umu-launcher not used)."
+                };
+                let status = if runner.kind == lx::RunnerKind::Wine { Status::Warn } else { Status::Ok };
+                let mut check = Check::new("runner", title, status, format!("{} · {how}", runner.label));
+                if env.pacman && !env.runners.iter().any(|r| r.label.to_ascii_lowercase().contains("cachyos")) {
+                    check.detail.push_str(" proton-cachyos (with the latest vkd3d-proton and NTSYNC) is recommended.");
+                    check.status = Status::Warn;
+                    check = check.fix("Install proton-cachyos", true, false);
+                }
+                check
+            }
+            Err(_) if env.pacman => Check::new(
+                "runner",
+                title,
+                Status::Bad,
+                "No Proton found. VODKA is a Windows program and needs Proton (Wine + vkd3d-proton) to run.",
+            )
+            .fix("Install proton-cachyos", true, false),
+            Err(error) => Check::new("runner", title, Status::Bad, format!("{error:#}")),
+        }
+    }
+
+    fn check_vulkan(facts: &Facts) -> Check {
+        let title = "Vulkan driver";
+        let dirs = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d"];
+        let icds: Vec<String> = dirs
+            .iter()
+            .filter_map(|d| fs::read_dir(d).ok())
+            .flat_map(|e| e.flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let wanted = match facts.vendor {
+            0x10de => "nvidia",
+            0x1002 => "radeon",
+            0x8086 => "intel",
+            _ => "",
+        };
+        if icds.is_empty() {
+            return Check::new("vulkan", title, Status::Bad, "No Vulkan driver is installed: vkd3d-proton needs Vulkan to run Direct3D 12.");
+        }
+        if !wanted.is_empty() && !icds.iter().any(|i| i.contains(wanted)) {
+            let package = if facts.vendor == 0x10de { "nvidia-utils" } else { "the Vulkan driver of your GPU" };
+            return Check::new(
+                "vulkan",
+                title,
+                Status::Bad,
+                format!("No {wanted} Vulkan driver found (installed: {}). Install {package}.", icds.join(", ")),
+            );
+        }
+        Check::new("vulkan", title, Status::Ok, format!("Installed: {}.", icds.join(", ")))
+    }
+
+    fn check_modeset(facts: &Facts) -> Option<Check> {
+        if facts.vendor != 0x10de {
+            return None;
+        }
+        let title = "NVIDIA DRM kernel modesetting";
+        let value = read_trimmed("/sys/module/nvidia_drm/parameters/modeset")?;
+        Some(if value == "Y" {
+            Check::new("modeset", title, Status::Ok, "On (needed for Wayland, VRR and tear-free presentation).")
+        } else {
+            Check::new(
+                "modeset",
+                title,
+                Status::Warn,
+                "Off: add nvidia_drm.modeset=1 to the kernel command line (most distributions and driver 560+ turn it on by default).",
+            )
+        })
+    }
+
+    fn check_ntsync(config: &Config) -> Check {
+        let title = "NTSYNC (Windows sync in the kernel)";
+        let present = Path::new("/dev/ntsync").exists();
+        if lx::ntsync_available() {
+            let detail = if config.linux.ntsync {
+                "Available and used: faster, more even frame times for a game with this many threads."
+            } else {
+                "Available, but turned off in Settings -> Linux."
+            };
+            return Check::new("ntsync", title, if config.linux.ntsync { Status::Ok } else { Status::Info }, detail);
+        }
+        if present {
+            return Check::new(
+                "ntsync",
+                title,
+                Status::Warn,
+                "/dev/ntsync exists but this user cannot open it. Proton falls back to fsync.",
+            );
+        }
+        let kernel = read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let has_module = Path::new(&format!("/lib/modules/{kernel}"))
+            .join("kernel/drivers/misc")
+            .read_dir()
+            .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("ntsync"))));
+        if has_module {
+            Check::new("ntsync", title, Status::Warn, "The ntsync module is not loaded: Proton falls back to fsync (slower).")
+                .fix("Load ntsync", true, false)
+        } else {
+            Check::new(
+                "ntsync",
+                title,
+                Status::Info,
+                "Not in this kernel (Linux 6.14+ has it; CachyOS kernels do). Proton uses fsync instead.",
+            )
+        }
+    }
+
+    fn check_map_count() -> Option<Check> {
+        let value: u64 = read_trimmed("/proc/sys/vm/max_map_count")?.parse().ok()?;
+        let title = "vm.max_map_count";
+        Some(if value >= MAP_COUNT {
+            Check::new("mapcount", title, Status::Ok, format!("{value}: enough memory mappings for the game."))
+        } else {
+            Check::new(
+                "mapcount",
+                title,
+                Status::Bad,
+                format!("{value}: too low. Large games under Proton run out of memory mappings and crash; {MAP_COUNT} is recommended."),
+            )
+            .fix("Raise to 1048576", true, false)
+        })
+    }
+
+    fn check_memory_linux(facts: &Facts) -> Check {
+        let title = "RAM and swap";
+        let total = facts.ram_gb + facts.swap_gb;
+        let detail = format!("{:.0} GB RAM + {:.0} GB swap/zram.", facts.ram_gb, facts.swap_gb);
+        if facts.ram_gb > 0.0 && total < 30.0 {
+            Check::new(
+                "swap",
+                title,
+                Status::Warn,
+                format!(
+                    "{detail} The game and the shader compiler can use more than 30 GB at peaks (the Windows build asks for a large pagefile). Add swap: a bigger zram (CachyOS: /etc/systemd/zram-generator.conf, zram-size = ram) or a swap file."
+                ),
+            )
+        } else {
+            Check::new("swap", title, Status::Ok, detail)
+        }
+    }
+
+    fn mount_of(path: &Path) -> Option<(String, String)> {
+        let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+        let path = path.canonicalize().ok()?;
+        mounts
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let _dev = f.next()?;
+                let target = f.next()?.replace("\\040", " ");
+                let fstype = f.next()?.to_owned();
+                Some((target, fstype))
+            })
+            .filter(|(target, _)| path.starts_with(target))
+            .max_by_key(|(target, _)| target.len())
+    }
+
+    fn check_game_fs(game_dir: &Path) -> Option<Check> {
+        if game_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let (mount, fstype) = mount_of(game_dir)?;
+        let title = "Game folder file system";
+        Some(match fstype.as_str() {
+            "ntfs" | "ntfs3" | "fuseblk" | "exfat" | "vfat" => Check::new(
+                "gamefs",
+                title,
+                Status::Warn,
+                format!("{fstype} at {mount}: Windows disks are slow under Linux and can break the game's file locks. Copy the game to a Linux file system (ext4, btrfs, xfs)."),
+            ),
+            _ => Check::new("gamefs", title, Status::Ok, format!("{fstype} ({mount}).")),
+        })
+    }
+
+    fn check_gamemode(config: &Config) -> Check {
+        let title = "Performance mode";
+        let tool = which("gamemoderun").map(|_| "GameMode").or_else(|| which("game-performance").map(|_| "game-performance"));
+        match (tool, config.linux.gamemode) {
+            (Some(tool), true) => Check::new("gamemode", title, Status::Ok, format!("{tool} runs the game (performance CPU governor and scheduling).")),
+            (Some(tool), false) => Check::new("gamemode", title, Status::Info, format!("{tool} is installed but turned off in Settings -> Linux.")),
+            (None, _) if which("pacman").is_some() => {
+                Check::new("gamemode", title, Status::Info, "GameMode is not installed (optional: performance CPU governor while playing).")
+                    .fix("Install GameMode", true, false)
+            }
+            (None, _) => Check::new("gamemode", title, Status::Info, "GameMode is not installed (optional)."),
+        }
+    }
+
+    pub fn run(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+        let facts = facts();
+        let mut checks = vec![check_gpu(&facts)];
+        checks.extend(check_driver(&facts));
+        checks.push(check_vulkan(&facts));
+        checks.push(check_runner(config));
+        checks.extend(check_preset(&facts, console, texture));
+        checks.extend(check_map_count());
+        checks.push(check_ntsync(config));
+        checks.push(check_memory_linux(&facts));
+        checks.extend(check_modeset(&facts));
+        checks.push(check_gamemode(config));
+        checks.push(check_game_files(&config.paths.game_dir));
+        checks.extend(check_game_fs(&config.paths.game_dir));
+        checks.push(check_shader_replace(config, root));
+        let mut disk = check_memory(&Facts::default(), &config.paths.cache_dir);
+        if !disk.detail.is_empty() {
+            disk.id = "disk";
+            disk.title = "Shader cache disk";
+            checks.push(disk);
+        }
+        checks
+    }
+
+    pub fn apply(id: &str) -> Option<Result<String>> {
+        Some(match id {
+            "mapcount" => lx::run_as_root(
+                "sysctl -w vm.max_map_count=1048576 && printf 'vm.max_map_count = 1048576\\n' > /etc/sysctl.d/80-vodka-max-map-count.conf",
+            )
+            .map(|()| "vm.max_map_count raised to 1048576 (kept after a restart).".into()),
+            "ntsync" => lx::run_as_root("modprobe ntsync && printf 'ntsync\\n' > /etc/modules-load.d/ntsync.conf && chmod 0666 /dev/ntsync")
+                .map(|()| "ntsync loaded (and loaded at every start).".into()),
+            "runner" => lx::run_as_root("pacman -S --needed --noconfirm proton-cachyos-slr umu-launcher || pacman -S --needed --noconfirm proton-cachyos umu-launcher")
+                .map(|()| "proton-cachyos and umu-launcher installed. Auto now picks proton-cachyos.".into()),
+            "gamemode" => lx::run_as_root("pacman -S --needed --noconfirm gamemode")
+                .map(|()| "GameMode installed.".into()),
+            _ => return None,
+        })
     }
 }
 

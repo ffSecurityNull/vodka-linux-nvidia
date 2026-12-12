@@ -16,7 +16,7 @@ export type Language =
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced' | 'linux'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -71,11 +71,46 @@ export interface Theme {
   colors: Values
 }
 
+/** How vodka.exe runs on Linux (through Proton). */
+export interface LinuxOptions {
+  runner: string
+  useUmu: boolean
+  prefix: string
+  ntsync: boolean
+  gamemode: boolean
+  mangohud: boolean
+  nvapi: boolean
+  protonLog: boolean
+  shaderCacheGb: number
+  extraEnv: string
+}
+
+export interface LinuxRunner {
+  id: string
+  label: string
+  kind: 'proton' | 'umuGe' | 'wine'
+  path: string
+  native: boolean
+}
+
+export interface LinuxEnvironment {
+  runners: LinuxRunner[]
+  auto: string | null
+  umu: string | null
+  gamemode: boolean
+  mangohud: boolean
+  ntsync: boolean
+  defaultPrefix: string
+  distro: string
+  pacman: boolean
+}
+
 export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
   language: Language
+  linux: LinuxOptions
 }
 
 export interface Definition {
@@ -96,6 +131,7 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  platform: string
 }
 
 export interface UpdateInfo {

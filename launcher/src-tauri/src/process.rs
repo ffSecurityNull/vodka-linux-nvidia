@@ -57,6 +57,10 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
+    /// The Proton runner and prefix of the running child (Linux), so Stop can
+    /// end Wine's processes too.
+    #[cfg(target_os = "linux")]
+    proton: Option<(crate::linux::RunnerInfo, PathBuf)>,
 }
 
 #[derive(Clone, Default)]
@@ -65,15 +69,18 @@ pub struct Runner {
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut command = Command::new(path);
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
     }
-    command
+    #[cfg(not(windows))]
+    Command::new(path)
 }
 
+#[cfg(windows)]
 fn ps_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -123,6 +130,11 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 /// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+    // The profile is an NVAPI driver setting of Windows; under Proton the
+    // driver's own Linux settings apply and dxvk-nvapi writes none.
+    if cfg!(not(windows)) {
+        return;
+    }
     let is_nvidia = crate::hardware::detect()
         .gpu
         .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
@@ -591,6 +603,9 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    /// The launcher's logs folder (Console -> Open Logs Folder).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    logs_dir: PathBuf,
 }
 
 impl Output {
@@ -623,6 +638,14 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
+            #[cfg(target_os = "linux")]
+            if let Some((runner, prefix)) = active.proton.clone()
+                && let Some(child) = active.child.as_mut()
+                && child.try_wait()?.is_none()
+            {
+                crate::linux::stop(child.id(), runner, prefix);
+                return Ok(());
+            }
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
@@ -642,6 +665,10 @@ impl Runner {
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
+        ensure!(
+            !(cfg!(not(windows)) && kind == Kind::Profile),
+            "The NVIDIA shader profile is a Windows driver setting; on Linux the driver's shader cache size is set by the launcher (Settings -> Linux)."
+        );
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let first = prepare_command(&config, &root, kind)?;
@@ -656,6 +683,7 @@ impl Runner {
             .open(logs.join("launcher.log"))?;
         let mut output = Output {
             app,
+            logs_dir: logs.clone(),
             log,
             status: Status {
                 kind,
@@ -668,8 +696,7 @@ impl Runner {
         };
         *active = Active {
             kind: Some(kind),
-            child: None,
-            cancelled: false,
+            ..Active::default()
         };
         drop(active);
         let runner = self.clone();
@@ -756,7 +783,7 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
-        let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
+        let report = self.execute(first, config, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
@@ -765,7 +792,7 @@ impl Runner {
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
-                return self.execute(recheck, output, false);
+                return self.execute(recheck, config, output, false);
             }
         }
         if kind == Kind::Shaders
@@ -782,22 +809,49 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .arg("--pipelines");
-            let mut report = self.execute(fallback, output, false)?;
+            let mut report = self.execute(fallback, config, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
         }
         Ok(report)
     }
 
-    fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
+    fn execute(&self, command: Command, config: &Config, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = config;
+        #[cfg(target_os = "linux")]
+        let (mut command, proton) = {
+            let mut launch = crate::linux::wrap(&command, config)?;
+            crate::linux::set_log_dir(&mut launch.command, &output.logs_dir);
+            output.note(format!(
+                "Proton: {} • prefix {}",
+                launch.runner.label,
+                launch.prefix.display()
+            ));
+            if launch.first_run {
+                output.message("Creating the Proton prefix (first start only, about a minute)…");
+                output.note("First start: Proton is creating the Wine prefix. This happens once.");
+            }
+            (launch.command, Some((launch.runner, launch.prefix)))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut command = command;
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut child = command.spawn().context("Starting vodka.exe")?;
+        let mut child = command.spawn().context(if cfg!(target_os = "linux") {
+            "Starting vodka.exe through Proton"
+        } else {
+            "Starting vodka.exe"
+        })?;
         let pid = child.id();
+        #[cfg(target_os = "linux")]
+        {
+            active.proton = proton;
+        }
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
@@ -900,7 +954,14 @@ impl Runner {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        self.active.lock().unwrap().child = None;
+        {
+            let mut active = self.active.lock().unwrap();
+            active.child = None;
+            #[cfg(target_os = "linux")]
+            {
+                active.proton = None;
+            }
+        }
         Ok(RunReport {
             exit: exit.unwrap(),
             pid,
@@ -915,11 +976,11 @@ impl Runner {
 
 /// The loader appends one timestamped record per panic or fault. A stack alone
 /// can exceed 24 lines, and the previous run can be just seconds old.
-fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
+fn latest_crash_record(text: &str, pid: Option<u32>, started: u64) -> Option<&str> {
     text.rsplit("unix time ").find_map(|record| {
         let (header, body) = record.split_once('\n')?;
         let (time, process) = header.trim_end().split_once(", process ")?;
-        (process.parse::<u32>().ok()? == pid && time.parse::<u64>().ok()? >= started)
+        (pid.is_none_or(|pid| process.parse::<u32>().ok() == Some(pid)) && time.parse::<u64>().ok()? >= started)
             .then_some(body.trim())
     })
 }
@@ -927,8 +988,11 @@ fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
     // Prefer the child's own output. It survives a fault before the file was flushed.
     if !report.fault.is_empty() {
-        return diagnose_run(kind, report.exit.code(), report.panic.as_deref(), &report.fault.join("\n"));
+        return diagnose_any(kind, report.exit.code(), report.panic.as_deref(), &report.fault.join("\n"));
     }
+    // Under Proton the child is umu/Proton, not vodka.exe: its pid is not the
+    // one VODKA writes in crashes.log, so only the start time matches there.
+    let pid = if cfg!(windows) { Some(report.pid) } else { None };
     let tail = [data_dir, root]
         .into_iter()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -938,11 +1002,97 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).ok()?;
-            latest_crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
+            latest_crash_record(&String::from_utf8_lossy(&bytes), pid, report.started)
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    diagnose_run(kind, report.exit.code(), report.panic.as_deref(), &tail)
+    diagnose_any(kind, report.exit.code(), report.panic.as_deref(), &tail)
+}
+
+/// [`diagnose_run`], with the Linux advice first under Proton.
+fn diagnose_any(kind: Kind, code: Option<i32>, panic: Option<&str>, tail: &str) -> String {
+    let mut code = code;
+    if cfg!(not(windows)) {
+        // Wine hands Unix only the low byte of a Windows exit code: take the
+        // exception code from VODKA's own crash lines when they have one.
+        if let Some(full) = exception_code(tail) {
+            code = Some(full as i32);
+        }
+        if let Some(message) = diagnose_linux(kind, code, tail) {
+            return message;
+        }
+    }
+    diagnose_run(kind, code, panic, tail)
+}
+
+#[cfg(test)]
+pub(crate) fn exception_code_for_tests(text: &str) -> Option<u32> {
+    exception_code(text)
+}
+
+/// The first `exception 0x????????` VODKA's crash report names.
+fn exception_code(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("exception 0x")? + "exception 0x".len();
+    let hex: String = lower[at..].chars().take_while(char::is_ascii_hexdigit).take(8).collect();
+    (hex.len() == 8).then(|| u32::from_str_radix(&hex, 16).ok()).flatten()
+}
+
+/// Advice for the failures whose Windows advice (pagefile, UAC, Windows
+/// graphics settings) does not apply under Proton.
+fn diagnose_linux(kind: Kind, code: Option<i32>, tail: &str) -> Option<String> {
+    let lower = tail.to_ascii_lowercase();
+    let hex = code.map(|c| c as u32);
+    if lower.contains("os error 1455")
+        || lower.contains("paging file is too small")
+        || lower.contains("out of memory")
+        || lower.contains("bad_alloc")
+        || hex == Some(0xC000_0409)
+    {
+        return Some(format!(
+            "{} ran out of memory (RAM + swap/zram). Give Linux at least 32 GB of RAM + swap (PC Setup shows yours), keep 20 GB free for the shader cache, close the browser and other heavy apps, and use Series S on 8 GB cards.",
+            kind.label()
+        ));
+    }
+    if matches!(hex, Some(0x887A_0005..=0x887A_0007))
+        || lower.contains("887a0005")
+        || lower.contains("device lost")
+        || lower.contains("vk_error_device_lost")
+    {
+        return Some(
+            "The GPU device was lost (vkd3d-proton DEVICE_LOST): update the NVIDIA driver, use Series S on 8 GB cards, turn off Frame Generation / MFG-Unlocker, and close the browser. Turn on the Proton log in Settings -> Linux and check logs for details."
+                .into(),
+        );
+    }
+    if lower.contains("unhandled page fault") && hex.is_none_or(|c| c < 0x100) {
+        return Some(format!(
+            "{} crashed inside Wine (unhandled page fault). Try another Proton build in Settings -> Linux (proton-cachyos or the newest GE-Proton), turn off MFG-Unlocker, and check logs.",
+            kind.label()
+        ));
+    }
+    if hex == Some(0xC000_0005) {
+        // The Windows advice for an access violation (pagefile, Windows
+        // graphics settings) means nothing under Proton.
+        if kind == Kind::Shaders {
+            return Some(
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update the NVIDIA driver, try another Proton build in Settings -> Linux, and close other heavy apps."
+                    .into(),
+            );
+        }
+        if !(lower.contains("+0x2215c35") || lower.contains("+0x23cf683")) {
+            return Some(
+                "Crash (0xC0000005 access violation): turn off Built-in MFG-Unlocker (Settings -> Upscaling), try another Proton build in Settings -> Linux, check that RAM + swap is at least 32 GB (PC Setup), and look at crashes.log in Open Logs Folder."
+                    .into(),
+            );
+        }
+    }
+    if hex == Some(78) {
+        return Some(
+            "Unsupported GPU or driver (exit 78): vkd3d-proton found no DirectX 12 ray tracing (DXR) on this card. Update the NVIDIA driver and check that Vulkan works (vulkaninfo), and that the Proton build is recent."
+                .into(),
+        );
+    }
+    None
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
@@ -1147,11 +1297,11 @@ mod tests {
              unix time 20, process 142\nlarp: host GPU failure: device removed\n",
             "  #1  other.dll+0x1\n".repeat(40)
         );
-        let record = latest_crash_record(&log, 42, 18).unwrap();
+        let record = latest_crash_record(&log, Some(42), 18).unwrap();
         assert!(record.starts_with("larp: unhandled exception"));
         assert!(!record.contains("1455") && !record.contains("device removed"));
-        assert_eq!(latest_crash_record(&log, 42, 20), None);
-        assert_eq!(latest_crash_record(&log, 2, 18), None);
+        assert_eq!(latest_crash_record(&log, Some(42), 20), None);
+        assert_eq!(latest_crash_record(&log, Some(2), 18), None);
     }
 
     #[test]
@@ -1214,6 +1364,20 @@ mod tests {
         let message = diagnose_run(Kind::Play, Some(0xE06D_7363_u32 as i32), None, "");
         assert!(message.contains("Update your GPU driver"), "{message}");
         assert!(!message.contains("exit code"), "{message}");
+    }
+
+    #[test]
+    fn exception_codes_are_read_from_crash_lines() {
+        assert_eq!(exception_code("larp: unhandled exception 0xC0000005 at game+0x1234"), Some(0xC000_0005));
+        assert_eq!(exception_code("unhandled exception 0xe06d7363 at KERNELBASE.dll"), Some(0xE06D_7363));
+        assert_eq!(exception_code("no code here"), None);
+        if cfg!(not(windows)) {
+            let message = diagnose_linux(Kind::Play, Some(0xC000_0409_u32 as i32), "").unwrap();
+            assert!(message.contains("swap"), "{message}");
+            let message = diagnose_linux(Kind::Play, Some(0xC000_0005_u32 as i32), "").unwrap();
+            assert!(!message.contains("Windows"), "{message}");
+            assert!(diagnose_linux(Kind::Play, Some(0x8000_0003_u32 as i32), "").is_none());
+        }
     }
 
     #[test]
