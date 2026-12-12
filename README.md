@@ -1,6 +1,6 @@
 # VODKA
 
-> **🐧 Linux port (unofficial).** This fork adds a native Linux build of the VODKA launcher that runs `vodka.exe` through Proton (tested: CachyOS, RTX 3070, GE-Proton11-13). See **[linux/README-LINUX.md](linux/README-LINUX.md)** (español / English). Report Linux issues here, not upstream.
+> **🐧 Linux port (unofficial).** This fork adds a native Linux build of the VODKA launcher that runs `vodka.exe` through Proton. **NVIDIA RTX only** (tested: CachyOS, RTX 3070, GE-Proton11-13); for AMD see [vodka-linux-amd](https://github.com/Mhyster/vodka-linux-amd). See **[linux/README-LINUX.md](linux/README-LINUX.md)** (español / English). Report Linux issues here, not upstream.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

@@ -2,6 +2,8 @@
 
 > **Port no oficial.** Este fork agrega un launcher nativo para Linux a [VODKA](https://github.com/skuza-oss/vodka) (de **skuza**). No es parte del proyecto oficial: los problemas del port reportalos acá, no en el repo de VODKA.
 >
+> **Solo NVIDIA.** Está hecho y probado para placas **NVIDIA RTX** (driver 595+). Los ajustes por defecto, los chequeos de PC Setup y los consejos de rendimiento asumen NVIDIA. **Con AMD no está probado**: para AMD usá [vodka-linux-amd](https://github.com/Mhyster/vodka-linux-amd), de Mhyster. Intel Arc no está soportado.
+>
 > **Este repositorio no contiene archivos del juego, assets, partidas, cachés ni binarios propietarios de SDKs.** Necesitás tu propia copia del juego.
 
 VODKA es un programa de Windows (`vodka.exe`). En Linux corre con **Proton**:
@@ -185,7 +187,7 @@ Licencia: GPL-3.0, igual que VODKA (ver `LICENSE`).
 
 ## English summary
 
-Unofficial native Linux build of the VODKA launcher (based on VODKA 0.6.3). It runs `vodka.exe` through Proton. Tested on CachyOS with an RTX 3070 and **GE-Proton11-13** + umu-launcher. Key points:
+Unofficial native Linux build of the VODKA launcher (based on VODKA 0.6.3). **NVIDIA RTX only** (driver 595+); AMD is untested, use [vodka-linux-amd](https://github.com/Mhyster/vodka-linux-amd) for AMD cards. It runs `vodka.exe` through Proton. Tested on CachyOS with an RTX 3070 and **GE-Proton11-13** + umu-launcher. Key points:
 
 - **Install Microsoft's `d3dcompiler_47` into the prefix** (`winetricks -q d3dcompiler_47`; the launcher does it automatically when winetricks is installed). Wine's builtin HLSL compiler rejects VODKA's ray-tracing passes, so ray tracing turns off and the world renders dark with colored noise.
 - NVIDIA defaults set by the launcher: `LARP_COMPACT_TEXTURES=0` (prevents `DEVICE_LOST`), `LARP_RT_WHOLE=1`, `VKD3D_CONFIG=no_descriptor_heap`, `RUST_MIN_STACK=67108864`, `LARP_BCPACK_OLD_BC7=1`.
