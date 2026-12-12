@@ -1,4 +1,4 @@
-# VODKA en Linux
+# VODKA Linux NVIDIA
 
 > **Port no oficial.** Este fork agrega un launcher nativo para Linux a [VODKA](https://github.com/skuza-oss/vodka) (de **skuza**). No es parte del proyecto oficial: los problemas del port reportalos acá, no en el repo de VODKA.
 >
@@ -53,8 +53,8 @@ Otras GPUs, distros o versiones de Proton pueden andar, pero no están probadas.
 ## Instalar el launcher
 
 ```bash
-git clone https://github.com/<tu-usuario>/vodka-linux.git
-cd vodka-linux
+git clone https://github.com/ffSecurityNull/vodka-linux-nvidia.git
+cd vodka-linux-nvidia
 ./linux/install-launcher.sh
 ```
 
